@@ -20,12 +20,87 @@ Edge offers it when the emulator is plugged in. It talks to the device's link
 - **System**: chip, partitions, reset reason, the services on the link,
   restart (or into download mode), and the firmware update (the updater with
   the espp OTA console). The generic services open in their espp web apps.
+- **Full flash**: every image of a build written through the chip's ROM
+  download mode (see below). It also works without a connection, for an
+  emulator that no longer starts.
 - **Console**: the console log, filtered, saved.
 
 Plain HTML / CSS / ES modules, no build step. `link.js` is the protocol
-(stream_frame frames, emu.control, the espp system service), `app.js` the
-page. It lives in esp-cpp/emulink (with `tools/emulink`), a submodule of
-both emulators.
+(stream_frame frames, emu.control, the espp system service), `flasher.js` the
+full flash (no DOM), `app.js` the page. It lives in esp-cpp/emulink (with
+`tools/emulink`), a submodule of both emulators.
+
+## Full flash
+
+A firmware update replaces the emulator only (its updater writes `ota_0`). A
+full flash writes every image of a build at its flash offset: bootloader,
+partition table, OTA data, the emulator and its updater. That brings the
+bootloader and updater up to date, and repairs an emulator that no longer
+starts. The chip is never erased as a whole: NVS and the core dump stay, and
+the SD card is not touched.
+
+1. **Full flash…**: the images are fetched and checked, then the emulator is
+   asked (system module) to restart into its ROM download mode. The link
+   drops, and the ROM shows up as Espressif's `303a:1001` "USB JTAG/serial
+   debug unit". An emulator that does not answer: hold its BOOT button while
+   resetting it or plugging it in.
+2. **Pick the download-mode port and flash** (a second click, because
+   choosing a port needs a user gesture): esptool-js connects to the ROM
+   without a reset, writes every image compressed and checks each against the
+   flash's MD5. Then it clears the force-download flag and restarts the chip
+   with the RTC / LP watchdog, and the page reconnects to the emulator.
+
+The images come from:
+- **The published build**: `firmware/latest/manifest.json` next to the page,
+  with the `.bin` files beside it.
+  - Format: `{"version", "project", "chip", "commit", "built", "note",
+    "files": [{"offset", "path", "role"}]}`.
+  - Each emulator's Pages workflow publishes its latest main build there.
+- **Your own build's files**: its `.bin` files and `flasher_args.json`, which
+  gives their offsets.
+  - From CI, unzip `firmware-binaries.zip` and pick everything in it.
+  - Without `flasher_args.json`, each emulator's own file names get its
+    layout, or you type the offsets in.
+
+Before anything is written, `checkImages()` checks the images:
+- every image is built for this chip and for its revision (from the image
+  headers);
+- nothing overlaps, and each image fits its partition;
+- no image would overwrite an NVS partition.
+
+### The port
+
+- **Desktop browsers** reach the ROM with Web Serial.
+- **Android's Chrome** has Web Serial but never lists USB serial ports, while
+  its WebUSB chooser does list the ROM. So on Android the ROM is opened as a
+  USB device: `UsbSerialPort` (`flasher.js`) is the part of a `SerialPort`
+  that esptool-js uses, built on WebUSB's CDC-ACM interfaces. Android has no
+  driver holding those.
+- **Desktop serial drivers** do hold CDC-ACM interfaces, so WebUSB cannot
+  claim them there.
+
+The card names the way it uses and offers the other one ("Pick it as a USB
+device instead") when both exist.
+
+### esptool-js
+
+The flashing is done by **esptool-js** (<https://github.com/espressif/esptool-js>),
+© Espressif Systems, Apache License 2.0. It is vendored same-origin as
+`esptool-bundle.js`: version 0.5.7, verbatim from
+`https://cdn.jsdelivr.net/npm/esptool-js@0.5.7/bundle.js`, the same file
+espp's `components/usb_device/web/` carries. `flasher.js` patches two things at
+runtime; re-check both when bumping the version.
+- `fixEsptoolChipDetect`: 0.5.7 detects the chip by reading `0x40001000`.
+  The ESP32-P4's ROM cannot read that address: it panics (load access fault)
+  and never answers again until it is reset. The patch asks the ROM for its
+  chip id first (GET_SECURITY_INFO), as esptool does.
+- `fixEsptoolReadTimeout`: 0.5.7 drops a read that timed out but leaves it
+  queued on the stream, where it swallows the chip's next bytes. A ROM
+  already waiting in download mode then never syncs.
+
+`node web/test/flasher_test.mjs` checks `flasher.js` without dependencies:
+the manifest, offsets, the image and partition checks, MD5, the port choice,
+`UsbSerialPort` against a WebUSB stand-in, and the chip-detect patch.
 
 Try it locally: `python3 -m http.server -d web 8000`, then open
 http://localhost:8000 (WebUSB needs https or localhost). Only one program can

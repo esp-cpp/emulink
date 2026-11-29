@@ -183,6 +183,22 @@ td.acts { text-align: right; white-space: nowrap; }
 /* system */
 .modules td code { font-size: 13px; }
 
+/* full flash */
+.linkish { appearance: none; background: none; border: 0; padding: 0; font: inherit; color: var(--accent2); text-decoration: underline; cursor: pointer; }
+.flash-source { margin: 12px 0 4px; }
+.flash-local { margin: 8px 0; }
+.flash-rows { margin-top: 10px; }
+.flash-rows input { width: 110px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.flash-rows input.bad { border-color: var(--bad); }
+.steps { margin: 14px 0 12px; padding-left: 22px; display: grid; gap: 6px; color: var(--muted); }
+.steps li.current { color: var(--text); font-weight: 550; }
+.steps li.done { color: var(--muted); text-decoration: line-through; text-decoration-color: var(--line); }
+.note { margin: 10px 0 0; padding: 8px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); }
+.note.ok { border-color: var(--ok); }
+.note.warn { border-color: var(--warn); }
+.note.err { border-color: var(--bad); }
+.log.flash-log { height: 220px; margin-top: 10px; font-size: 12px; }
+
 /* console */
 .console-tools input[type=search] { flex: 1; min-width: 160px; }
 .log { background: #0a0c0f; color: #cfd6de; border: 1px solid var(--line); border-radius: var(--radius); padding: 12px; height: 62vh; overflow: auto; font-size: 12.5px; line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere; }

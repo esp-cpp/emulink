@@ -1,6 +1,8 @@
 // Emulator Console: the web app the emulators advertise as their WebUSB
 // landing page. Shared, byte for byte, by esp-box-emu and tab5-emu.
 import { BUTTONS, Control, ControlError, DEVICES, MODULE, PID, ROOT, UsbLink, VID, rgb565ToImageData } from "./link.js";
+import { CHIPS, MANIFEST_PATH, checkImages, chipKey, flashImages, hexAddr, imageHeader, localOffsets, parseManifest,
+         parseOffset, requestRomPort, romTransport } from "./flasher.js";
 
 const $ = (id) => document.getElementById(id);
 const h = (tag, attrs = {}, ...kids) => {
@@ -131,6 +133,7 @@ async function connect(device) {
   if (state.discovery && !control) toast("This device has no emulator control module", true);
   else if (control && control.version < 4) toast(`Firmware speaks control protocol ${control.version}: update it for every feature here (4).`, true);
   showTab(state.tab);
+  flash.onConnected();
   if (state.tab !== "library") loadLibrary().catch(() => {}); // (the names for the status)
   pollStatus();
   state.statusTimer = setInterval(pollStatus, 1000);
@@ -150,8 +153,7 @@ async function disconnect() {
   clearDeviceCaches();
   if (link) { link.onclose = null; await link.close(); }
   $("connectBtn").hidden = false; $("disconnectBtn").hidden = true;
-  $("welcome").hidden = false;
-  for (const p of document.querySelectorAll("[data-panel]")) p.hidden = true;
+  showTab(state.tab); // (the welcome, or the full flash, which works without the link)
   setPill("", "Not connected");
   $("deviceSub").textContent = "esp-box-emu · tab5-emu over USB";
 }
@@ -161,8 +163,9 @@ function onLinkLost() {
   disconnect().then(() => {
     setPill("warn", "Disconnected");
     if (!state.autoReconnect) return; // (handed off: the updater went down with it)
-    toast("The device went away (restarted or unplugged); it reconnects when it is back.");
     state.waitingFor = serial;
+    if (flash.takeLinkLoss()) { setPill("warn", "Download mode"); return; } // (asked for: the full flash's step 1)
+    toast("The device went away (restarted or unplugged); it reconnects when it is back.");
   });
 }
 
@@ -295,8 +298,16 @@ function drawSpark(canvas, series, colors) {
 function showTab(tab) {
   state.tab = tab;
   for (const b of document.querySelectorAll("#tabs button")) b.classList.toggle("active", b.dataset.tab === tab);
+  // (on a phone the tab row scrolls: keep the chosen tab in view)
+  const bar = $("tabs"), btn = bar.querySelector(`button[data-tab="${tab}"]`);
+  if (btn && (btn.offsetLeft < bar.scrollLeft || btn.offsetLeft + btn.offsetWidth > bar.scrollLeft + bar.clientWidth)) bar.scrollLeft = btn.offsetLeft - 16;
+  // without the link only the full flash works (a device in download mode, or
+  // one that does not start, has no link)
+  const shown = state.link ? tab : tab === "flash" ? "flash" : null;
+  $("welcome").hidden = !!shown;
+  for (const p of document.querySelectorAll("[data-panel]")) p.hidden = p.dataset.panel !== shown;
+  if (tab === "flash") flash.open();
   if (!state.link) return;
-  for (const p of document.querySelectorAll("[data-panel]")) p.hidden = p.dataset.panel !== tab;
   if (tab !== "screen") stopLive();
   if (tab === "library") loadLibrary();
   if (tab === "files") loadFiles(state.cwd);
@@ -789,6 +800,310 @@ async function reboot(bootloader) {
   await guarded(() => state.ctl.reboot(bootloader));
 }
 
+// ------------------------------------------------------------- full flash --
+// Step 1 (Full flash…): the images (the build published next to this page, or
+// the user's own files) are checked, then the emulator restarts into its ROM
+// download mode (system module) and the link drops. Step 2 (a second click:
+// choosing a port needs a user gesture): the ROM's port, then esptool-js
+// writes and verifies every image (flasher.js) and restarts the chip, which
+// comes back as the emulator and is reconnected.
+// Each emulator's build layout, for files picked without flasher_args.json
+const LAYOUTS = {
+  "esp-box-emu": { "bootloader.bin": 0x0, "partition-table.bin": 0x8000, "ota_data_initial.bin": 0x10000,
+                   "esp-box-emu.bin": 0x20000, "esp-box-emu-updater.bin": 0xc20000 },
+  "tab5-emu": { "bootloader.bin": 0x2000, "partition-table.bin": 0x9000, "ota_data_initial.bin": 0x10000,
+                "tab5-emu.bin": 0x20000, "tab5-emu-updater.bin": 0xd20000 },
+};
+const CHIP_BY_IMAGE_ID = Object.fromEntries(Object.entries(CHIPS).map(([k, c]) => [c.imageChipId, k]));
+// the commit in a firmware version ("v1.0.0-33-gd0f808b", or CI's bare "d0f808b")
+const commitOf = (v) => (/(?:^|-g)([0-9a-f]{7,40})(?:-dirty)?$/.exec(v || "") || [])[1] || "";
+const sameBuild = (running, m) => !!running && !!m && (running === m.version ||
+  (!!commitOf(running) && (m.commit || commitOf(m.version)).startsWith(commitOf(running))));
+
+const flash = (() => {
+  let manifest = null, manifestError = "", manifestMissing = false, checking = false, checkedAt = 0;
+  let source = "published";        // "published" | "local"
+  let local = [];                  // [{ name, data, offset }] the user's files
+  let images = null, imagesFrom = "", imagesChip = null;
+  let phase = "idle";              // idle | preparing | rebooting | awaitingPort | flashing
+  let via = null;                  // how the ROM's port is reached: "serial" | "usb" (WebUSB: Android)
+  let device = null;               // the connected emulator's system info
+  let flashed = null;              // what the last full flash wrote, until the emulator is back
+  let expectLoss = false;          // the link drop step 1 asked for
+  const errText = (e) => (e && e.message) || String(e);
+  const busy = () => phase === "preparing" || phase === "rebooting" || phase === "flashing";
+
+  function note(cls, text) {
+    const n = $("flashNote");
+    n.hidden = !text; n.className = "note" + (cls ? " " + cls : ""); n.textContent = text || "";
+  }
+  function raw(text) {
+    const l = $("flashLog");
+    l.hidden = false;
+    l.textContent += String(text).replace(/\r/g, "");
+    if (l.textContent.length > 80000) l.textContent = l.textContent.slice(-60000);
+    l.scrollTop = l.scrollHeight;
+  }
+  function log(text) { const t = $("flashLog").textContent; raw((t && !t.endsWith("\n") ? "\n" : "") + text + "\n"); }
+
+  // ---- the published build ----
+  async function checkManifest(force) {
+    if (checking || busy()) return;
+    if (!force && checkedAt && Date.now() - checkedAt < 5 * 60 * 1000) return;
+    checking = true; render();
+    try {
+      if (location.protocol === "file:") throw Object.assign(new Error("the page was opened from a file, so nothing is published next to it"), { missing: true });
+      const url = new URL(MANIFEST_PATH, location.href).href;
+      let res;
+      try { res = await fetch(url, { cache: "no-store" }); }
+      catch (e) { throw Object.assign(new Error("could not fetch " + MANIFEST_PATH + " (" + errText(e) + ")"), { missing: true }); }
+      if (res.status === 404) throw Object.assign(new Error("no build is published next to this page"), { missing: true });
+      if (!res.ok) throw new Error(MANIFEST_PATH + ": HTTP " + res.status);
+      const text = await res.text();
+      const m = Object.assign(parseManifest(text), { url, note: (() => { try { return String(JSON.parse(text).note || ""); } catch (_) { return ""; } })() });
+      if (!manifest || manifest.version !== m.version || JSON.stringify(manifest.files) !== JSON.stringify(m.files)) {
+        if (imagesFrom === "published") images = null;
+      }
+      manifest = m; manifestError = ""; manifestMissing = false;
+    } catch (e) {
+      manifest = null; manifestError = errText(e); manifestMissing = !!e.missing;
+      if (imagesFrom === "published") images = null;
+      if (manifestMissing && source === "published" && !local.length) setSource("local");
+    } finally { checking = false; checkedAt = Date.now(); render(); }
+  }
+  async function downloadPublished() {
+    const out = [];
+    for (const [i, f] of manifest.files.entries()) {
+      note("", `Downloading ${f.path} (${i + 1} of ${manifest.files.length})…`);
+      let res;
+      try { res = await fetch(new URL(f.path, manifest.url).href, { cache: "no-store" }); }
+      catch (e) { throw new Error("could not download " + f.path + " (" + errText(e) + ")"); }
+      if (!res.ok) throw new Error(f.path + " is not published next to manifest.json (HTTP " + res.status + ")");
+      out.push({ offset: f.offset, name: f.path, data: new Uint8Array(await res.arrayBuffer()) });
+    }
+    return out;
+  }
+
+  // ---- the user's files ----
+  async function pickFiles(list) {
+    const read = await Promise.all([...list].map(async (f) => ({ name: f.name, data: new Uint8Array(await f.arrayBuffer()) })));
+    try {
+      // (picked again: a file of the same name replaces the earlier one)
+      const all = [...local.filter((l) => !read.some((r) => r.name === l.name)).map(({ name, data }) => ({ name, data })), ...read];
+      const project = device?.project || state.status?.project || "";
+      const placed = localOffsets(all, LAYOUTS[project] || {});
+      // keep offsets typed in by hand
+      local = placed.map((f) => { const was = local.find((l) => l.name === f.name); return was && !Number.isNaN(was.offset) && Number.isNaN(f.offset) ? { ...f, offset: was.offset } : f; })
+                    .sort((a, b) => (Number.isNaN(a.offset) ? 1e12 : a.offset) - (Number.isNaN(b.offset) ? 1e12 : b.offset));
+      if (imagesFrom === "local") images = null;
+      note("", "");
+    } catch (e) { note("err", errText(e)); }
+    render();
+  }
+
+  function chipFor(files) {
+    if (source === "published" && manifest) return manifest.chip;
+    for (const f of files) { const hd = imageHeader(f.data); if (hd && CHIP_BY_IMAGE_ID[hd.chipId]) return CHIP_BY_IMAGE_ID[hd.chipId]; }
+    return device ? chipKey(device.chip) : null;
+  }
+  // the images (published or local) checked: throws saying what is wrong
+  async function prepare() {
+    let files;
+    if (source === "published") {
+      if (!manifest) await checkManifest(true);
+      if (!manifest) throw new Error(manifestError || "no published build");
+      if (device?.project && manifest.project && device.project !== manifest.project)
+        throw new Error(`the published build is ${manifest.project}, but this emulator is ${device.project}`);
+      files = await downloadPublished();
+    } else {
+      if (!local.length) throw new Error("pick the build's files first");
+      const bad = local.filter((f) => !Number.isInteger(f.offset));
+      if (bad.length) throw new Error("no flash offset for " + bad.map((f) => f.name).join(", ") + " (pick flasher_args.json with them, or type it in)");
+      files = local.map(({ offset, name, data }) => ({ offset, name, data }));
+    }
+    const chip = chipFor(files);
+    if (!chip || !CHIPS[chip]) throw new Error("these images are for no chip this page can flash");
+    if (device && chipKey(device.chip) !== chip) throw new Error(`these images are for the ${CHIPS[chip].name}, but this emulator is an ${device.chip}`);
+    const check = checkImages(files, chip, device?.chip_revision ?? null);
+    for (const w of check.warnings) log("Warning: " + w + ".");
+    if (check.errors.length) throw new Error(check.errors.join("; "));
+    images = files.sort((a, b) => a.offset - b.offset); imagesFrom = source; imagesChip = chip;
+    log(`Images (${source === "published" ? "published " + manifest.version : "your files"}): ` +
+        images.map((f) => `${hexAddr(f.offset)} ${f.name} (${fmtBytes(f.data.length)})`).join(", ") +
+        (check.kept.length ? "; kept: " + check.kept.map((p) => `${p.label || "nvs"} @ ${hexAddr(p.offset)}`).join(", ") : "") + ".");
+    return images;
+  }
+
+  // ---- step 1: into the ROM download mode ----
+  async function start() {
+    if (busy() || !via) return;
+    $("flashLog").textContent = ""; $("flashLog").hidden = true; progressRow(null);
+    phase = "preparing"; render();
+    try {
+      if (state.ctl && !device) device = await state.ctl.info().catch(() => null);
+      await prepare();
+    } catch (e) { phase = "idle"; note("err", "Cannot start the full flash: " + errText(e) + "."); render(); return; }
+    if (!state.ctl) {
+      phase = "awaitingPort"; render();
+      note("warn", "No emulator is connected, so the page cannot restart one into download mode. Hold the emulator's BOOT button while resetting it (or plugging it in), then pick its port.");
+      return;
+    }
+    const what = imagesFrom === "published" ? "the published build " + manifest.version : "your " + images.length + " files";
+    const ok = await confirmModal("Full flash this emulator?",
+      `Writes ${what} (${images.length} images). The emulator restarts into its ROM download mode now (a running game is left without saving), then you pick its port. The SD card and its settings are not touched.`,
+      "Restart into download mode");
+    if (!ok || !state.ctl) { phase = "idle"; note("", "Full flash cancelled."); render(); return; }
+    phase = "rebooting"; render();
+    try {
+      expectLoss = true;
+      await state.ctl.reboot(true, 500);
+      log("The emulator is restarting into its ROM download mode.");
+    } catch (e) {
+      // (it can go before its answer does)
+      log("The emulator went away before answering (" + errText(e) + "): it is entering download mode.");
+    }
+    phase = "awaitingPort";
+    note("warn", "Now click “Pick the download-mode port and flash” and choose the Espressif port (303a:1001, “USB JTAG/serial debug unit”). Not listed yet? Wait a second and click again.");
+    render();
+  }
+
+  // ---- step 2: the ROM's port, and the flash ----
+  async function pickAndFlash() {
+    if (busy() || !via) return;
+    let port;
+    try { port = await requestRomPort(via); } // (first: the click's user activation)
+    catch (e) {
+      if (e && e.name === "NotFoundError") note("warn", "No port chosen. In download mode the emulator is an Espressif USB device (303a:1001); click again once it is listed." + (viaOther() ? " Not listed at all? Try “" + viaOtherLabel() + "”." : ""));
+      else note("err", "Choosing the port failed: " + errText(e) + ".");
+      return;
+    }
+    const before = phase;
+    phase = "flashing"; render();
+    let lock = null;
+    try { lock = await navigator.wakeLock?.request("screen"); } catch (_) {}
+    const t0 = Date.now();
+    try {
+      if (!images || imagesFrom !== source) await prepare();
+      note("", "Connecting to the ROM…");
+      let esptool;
+      try { esptool = await import("./esptool-bundle.js"); }
+      catch (e) { throw new Error("esptool-js could not be loaded (" + errText(e) + ")" + (location.protocol === "file:" ? ": serve the page over http(s) instead of opening the file" : "")); }
+      await flashImages({
+        port, files: images, chip: imagesChip, esptool, log, raw,
+        progress: ({ done, total, file, index, count }) => {
+          const s = (Date.now() - t0) / 1000;
+          progressRow(done / total, `Writing ${file.name} (${index + 1} of ${count}) · ${Math.round((100 * done) / total)}%` + (s > 1 ? ` · ${(done / 1024 / s).toFixed(0)} KiB/s` : ""));
+        },
+      });
+      flashed = imagesFrom === "published" ? manifest : "your files";
+      phase = "idle";
+      progressRow(1, `Done in ${((Date.now() - t0) / 1000).toFixed(0)} s`);
+      note("ok", "Full flash done: every image was written and verified, and the emulator is restarting into it. The page connects to it again when it is back (a few seconds); if it does not come back, reset or replug it.");
+    } catch (e) {
+      phase = before === "awaitingPort" ? "awaitingPort" : "idle";
+      const msg = errText(e);
+      log("Failed: " + msg);
+      let tip = "";
+      if (/connect|sync|timeout|download mode/i.test(msg)) tip = " Check that the port is the emulator's in download mode (303a:1001), then try again.";
+      else if (/md5|verif/i.test(msg)) tip = " The written data did not verify: try again (another cable or USB port can help).";
+      else if (/taken|claim|access/i.test(msg) && via === "usb") tip = " This system's serial driver holds the port: use “" + viaOtherLabel() + "”.";
+      note("err", "Full flash failed: " + msg + "." + tip + " The emulator stays in download mode until it is reset, so it can simply be retried.");
+    } finally {
+      try { await lock?.release(); } catch (_) {}
+      render();
+    }
+  }
+
+  function progressRow(frac, text = "") {
+    $("flashProgressRow").hidden = frac == null;
+    if (frac == null) return;
+    $("flashProgress").value = frac; $("flashProgressText").textContent = text;
+  }
+
+  // ---- the port: Web Serial, or WebUSB (Android) ----
+  const viaLabel = (v) => (v === "usb" ? "a USB device (WebUSB, as on Android)" : v === "serial" ? "a serial port (Web Serial)" : "—");
+  const viaOther = () => {
+    const other = via === "usb" ? "serial" : "usb";
+    const ok = other === "usb" ? !!navigator.usb?.requestDevice : !!navigator.serial?.requestPort;
+    return ok ? other : null;
+  };
+  const viaOtherLabel = () => (viaOther() === "usb" ? "Pick it as a USB device instead" : "Pick it as a serial port instead");
+
+  function setSource(v) {
+    source = v;
+    for (const r of document.querySelectorAll('input[name="flashSource"]')) r.checked = r.value === v;
+    render();
+  }
+
+  function render() {
+    const running = state.status?.firmware || device?.firmware || "";
+    $("flashOffered").textContent = checking ? "checking…"
+      : manifest ? manifest.version + (manifest.commit && !manifest.commit.startsWith(commitOf(manifest.version) || "-") ? ` (${manifest.commit.slice(0, 7)})` : "") + (manifest.built ? `, built ${manifest.built}` : "") +
+        (manifest.project ? ` · ${manifest.project}` : "") + (running ? (sameBuild(running, manifest) ? ` · the commit this emulator runs (${running})` : ` · this emulator runs ${running}`) : "")
+      : checkedAt ? (manifestMissing ? manifestError : "unusable: " + manifestError) : "not checked yet";
+    $("flashManifestNote").hidden = !(manifest && manifest.note && source === "published");
+    $("flashManifestNote").textContent = manifest?.note || "";
+    const list = images && imagesFrom === source ? images : source === "published" ? manifest?.files.map((f) => ({ offset: f.offset, name: f.path })) : local;
+    $("flashFiles").textContent = list && list.length ? list.map((f) => (Number.isInteger(f.offset) ? hexAddr(f.offset) : "?") + " " + f.name).join(" · ") + (images && imagesFrom === source ? " (checked)" : "") : "—";
+    $("flashVia").textContent = via ? viaLabel(via) : "this browser can reach no USB port: use Chrome or Edge (desktop, or Android)";
+    $("flashViaBtn").hidden = !via || !viaOther() || phase === "flashing";
+    $("flashViaBtn").textContent = viaOther() ? viaOtherLabel() : "";
+    $("flashLocal").hidden = source !== "local";
+    $("flashRows").tBodies[0].replaceChildren(...local.map((f) => {
+      const off = h("input", { type: "text", value: Number.isInteger(f.offset) ? hexAddr(f.offset) : "", placeholder: "0x…", spellcheck: "false", "aria-label": "Flash offset of " + f.name, class: Number.isInteger(f.offset) ? null : "bad" });
+      off.oninput = () => { const v = parseOffset(off.value); f.offset = Number.isInteger(v) ? v : NaN; off.classList.toggle("bad", !Number.isInteger(v)); if (imagesFrom === "local") images = null; };
+      off.onchange = () => render();
+      return h("tr", {}, h("td", {}, f.name), h("td", {}, off), h("td", { class: "num" }, fmtBytes(f.data.length)),
+        h("td", { class: "acts" }, h("button", { class: "btn small", onclick: () => { local = local.filter((x) => x !== f); if (imagesFrom === "local") images = null; render(); } }, "Remove")));
+    }));
+    $("flashCheckBtn").disabled = checking || busy();
+    const step1Done = phase === "awaitingPort" || phase === "flashing";
+    $("flashStep1").className = step1Done ? "done" : phase === "preparing" || phase === "rebooting" || (phase === "idle" && state.link) ? "current" : "";
+    $("flashStep2").className = step1Done || (phase === "idle" && !state.link) ? "current" : "";
+    $("flashStartBtn").textContent = phase === "preparing" ? "Preparing…" : phase === "rebooting" ? "Restarting…" : "Full flash…";
+    $("flashStartBtn").disabled = !via || busy();
+    $("flashStartBtn").classList.toggle("primary", phase !== "awaitingPort");
+    $("flashPortBtn").textContent = phase === "flashing" ? "Flashing…" : "Pick the download-mode port and flash";
+    $("flashPortBtn").disabled = !via || busy();
+    $("flashPortBtn").classList.toggle("primary", phase === "awaitingPort" || phase === "flashing");
+    for (const r of document.querySelectorAll('input[name="flashSource"]')) r.disabled = busy();
+  }
+
+  return {
+    init() {
+      via = romTransport();
+      $("flashStartBtn").onclick = () => start();
+      $("flashPortBtn").onclick = () => pickAndFlash();
+      $("flashCheckBtn").onclick = () => checkManifest(true);
+      $("flashViaBtn").onclick = () => { const o = viaOther(); if (o) { via = o; note("", ""); render(); } };
+      $("flashPick").onchange = (e) => { pickFiles(e.target.files); e.target.value = ""; };
+      for (const r of document.querySelectorAll('input[name="flashSource"]')) r.onchange = () => { if (r.checked) setSource(r.value); };
+      addEventListener("beforeunload", (e) => { if (phase === "flashing") { e.preventDefault(); e.returnValue = ""; } });
+      render();
+    },
+    open() {
+      checkManifest(false);
+      if (state.ctl && !device) state.ctl.info().then((i) => { device = i; render(); }).catch(() => {});
+      render();
+    },
+    onConnected() {
+      device = null;
+      if (flashed) {
+        const was = flashed; flashed = null;
+        state.ctl?.info().then((i) => {
+          device = i;
+          note(was === "your files" || sameBuild(i?.firmware, was) ? "ok" : "warn", `The emulator is back${i?.firmware ? ", running " + i.firmware : ""}` +
+               (was !== "your files" && i?.firmware && !sameBuild(i.firmware, was) ? `, not the published ${was.version}: was the flash interrupted?` : "."));
+          render();
+        }).catch(() => {});
+      }
+      if (state.tab === "flash") flash.open();
+    },
+    // the link drop step 1 asked for: true once
+    takeLinkLoss() { const e = expectLoss; expectLoss = false; return e; },
+  };
+})();
+
 // ---------------------------------------------------------------- console --
 const ANSI = /\x1b\[[0-9;]*m/g;
 let logLines = [];
@@ -903,6 +1218,8 @@ function init() {
   $("rebootBtn").onclick = () => reboot(false);
   $("bootloaderBtn").onclick = () => reboot(true);
   $("serialBtn").onclick = () => openSerial();
+  $("welcomeFlashBtn").onclick = () => showTab("flash");
+  flash.init();
   $("logFilter").oninput = () => renderLog();
   $("clearLogBtn").onclick = () => { logLines = []; $("log").replaceChildren(); };
   $("saveLogBtn").onclick = () => download(`console-${Date.now()}.log`, logLines.join("\n"), "text/plain");

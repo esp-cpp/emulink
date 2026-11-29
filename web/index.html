@@ -31,6 +31,7 @@
     <button data-tab="files">Files</button>
     <button data-tab="settings">Settings</button>
     <button data-tab="system">System</button>
+    <button data-tab="flash">Full flash</button>
     <button data-tab="console">Console</button>
   </nav>
 
@@ -46,6 +47,7 @@
       <p class="muted">Nothing to install: the page talks to the device's link interface (WebUSB). Close
         <code>emulink</code> first, only one program can use the link at a time.</p>
       <button class="btn primary big" id="welcomeConnectBtn">Connect to the emulator</button>
+      <p class="muted small">Emulator not starting? <button class="linkish" id="welcomeFlashBtn">Full flash it</button> through its ROM download mode.</p>
     </section>
 
     <!-- Dashboard -->
@@ -216,7 +218,8 @@
         <article class="card">
           <h2>Firmware update</h2>
           <p class="muted">The emulator restarts into its updater, and the espp OTA console opens in a new tab to send the new firmware (<code>build/&lt;app&gt;.bin</code>).</p>
-          <button class="btn primary" id="updateBtn">Update firmware…</button>
+          <div class="row gap"><button class="btn primary" id="updateBtn">Update firmware…</button><button class="btn" data-goto="flash">Full flash…</button></div>
+          <p class="hint">A full flash also writes the bootloader, partition table and updater.</p>
         </article>
         <article class="card">
           <h2>Restart</h2>
@@ -230,6 +233,44 @@
           <h2>Services on the link</h2>
           <table class="modules" id="modules"><thead><tr><th>Module</th><th>Protocol</th><th></th></tr></thead><tbody></tbody></table>
           <p class="hint">The generic services have their own espp web apps; opening one hands the device over to it. The <a href="https://esp-cpp.github.io/espp/apps/dispatcher_hub.html" target="_blank" rel="noopener">espp Device Hub</a> lists them all.</p>
+        </article>
+      </div>
+    </section>
+
+    <!-- Full flash (also without a connection: the link drops in download mode) -->
+    <section class="panel" data-panel="flash" hidden>
+      <div class="grid cards">
+        <article class="card wide">
+          <h2>Full flash</h2>
+          <p class="muted">Writes every image of a build at its flash offset: bootloader, partition table, OTA data, the emulator and its updater. It goes through the chip's ROM download mode, with esptool-js. A firmware update only replaces the emulator; a full flash also brings the bootloader and updater up to date, and repairs an emulator that no longer starts. The SD card (games, saves, settings) is not touched, and neither is the NVS partition.</p>
+          <dl class="kv">
+            <dt>Published</dt><dd id="flashOffered">not checked yet</dd>
+            <dt>Images</dt><dd id="flashFiles">—</dd>
+            <dt>Port</dt><dd id="flashVia">—</dd>
+          </dl>
+          <p class="hint" id="flashManifestNote" hidden></p>
+          <div class="row gap flash-source">
+            <label class="toggle"><input type="radio" name="flashSource" value="published" checked> Published build</label>
+            <label class="toggle"><input type="radio" name="flashSource" value="local"> My own build's files</label>
+            <button class="btn small" id="flashCheckBtn">Check again</button>
+          </div>
+          <div class="flash-local" id="flashLocal" hidden>
+            <p class="hint">Pick the build's <code>.bin</code> files, with its <code>flasher_args.json</code> for their offsets: from the CI's <code>firmware-binaries.zip</code> (unzipped), or a local build's <code>build/</code> (<code>bootloader/bootloader.bin</code>, <code>partition_table/partition-table.bin</code>, <code>ota_data_initial.bin</code>, the app, <code>updater/</code>…).</p>
+            <label class="btn">Choose files…<input type="file" id="flashPick" multiple accept=".bin,.json,application/octet-stream,application/json" hidden></label>
+            <table class="files flash-rows" id="flashRows"><thead><tr><th>File</th><th>Offset</th><th class="num">Size</th><th></th></tr></thead><tbody></tbody></table>
+          </div>
+          <ol class="steps">
+            <li id="flashStep1">Restart the emulator into its ROM download mode: the page asks it to (the USB link drops). One that does not start: hold its BOOT button while resetting it or plugging it in.</li>
+            <li id="flashStep2">Pick its download-mode port (Espressif <code>303a:1001</code>, “USB JTAG/serial debug unit”) and flash. It takes about a minute; keep it plugged in.</li>
+          </ol>
+          <div class="row gap">
+            <button class="btn primary" id="flashStartBtn">Full flash…</button>
+            <button class="btn" id="flashPortBtn">Pick the download-mode port and flash</button>
+            <button class="btn small" id="flashViaBtn" hidden></button>
+          </div>
+          <div class="transfer" id="flashProgressRow" hidden><span id="flashProgressText"></span><progress id="flashProgress" max="1" value="0"></progress></div>
+          <p class="note" id="flashNote" hidden></p>
+          <pre class="log flash-log" id="flashLog" hidden></pre>
         </article>
       </div>
     </section>
