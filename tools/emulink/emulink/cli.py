@@ -417,16 +417,71 @@ def cmd_coredump(args) -> int:
     return 0
 
 
+# esp_app_desc_t::app_elf_sha256 in an app image: after the image header (24
+# bytes) and the first segment's (8), at 0x90 in the descriptor
+APP_ELF_SHA256_OFFSET = 0xB0
+
+
+def _core_files(binary: str, image: bytes) -> Optional[dict]:
+    """The game cores' files the build wrote next to the app (cores/cores.json,
+    tab5-emu: their code runs from the SD card), checked to be the same
+    build's; None if it has none."""
+    manifest = os.path.join(os.path.dirname(os.path.abspath(binary)), "cores", "cores.json")
+    if not os.path.exists(manifest):
+        return None
+    m = json.load(open(manifest))
+    sha = image[APP_ELF_SHA256_OFFSET:APP_ELF_SHA256_OFFSET + 32].hex()
+    if sha != m["elf_sha256"]:
+        raise ValueError(f"{manifest} is another build's (ELF {m['elf_sha256'][:8]}, the image's {sha[:8]})")
+    m["dir"] = os.path.dirname(manifest)
+    return m
+
+
+def _push_core_files(c: Control, cores: dict) -> None:
+    """Copy the core files into their folder on the card (cores/<ELF SHA-256
+    prefix>: the running firmware keeps its own), skipping files already
+    there at their size (the firmware checks each one's CRC when it loads it)."""
+    card_dir = cores["card_dir"]
+    c.mkdir(card_dir)
+    there = {e["name"]: e["size"] for e in c.ls(card_dir) if not e["dir"]}
+    start, pushed = time.monotonic(), 0
+    for f in cores["files"]:
+        local = os.path.join(cores["dir"], f["file"])
+        size = os.path.getsize(local)
+        if there.get(f["file"]) == size:
+            continue
+        c.write_file(f"{card_dir}/{f['file']}", open(local, "rb").read(), _progress(f["file"]))
+        pushed += size
+    took = time.monotonic() - start
+    print(f"core files: {pushed // 1024} KB copied to {card_dir} in {took:.0f} s"
+          if pushed else f"core files: already in {card_dir}")
+
+
+def _prune_core_files(c: Control, cores: dict) -> None:
+    """Delete the other builds' core folders (only the running firmware's can load)."""
+    keep = cores["card_dir"].rsplit("/", 1)[-1]
+    parent = cores["card_dir"].rsplit("/", 1)[0]
+    for e in c.ls(parent):
+        if e["dir"] and e["name"] != keep:
+            c.rm(f"{parent}/{e['name']}")
+            print(f"core files: removed {parent}/{e['name']} (another build's)")
+
+
 def cmd_ota(args) -> int:
     """Flash a new app over USB. On the Tab5 (no second emulator slot) the
-    emulator reboots into the updater app first, which takes the image."""
+    emulator reboots into the updater app first, which takes the image. A
+    build with core files (cores/ next to the app) copies those to the card
+    first."""
     espp_tools.load("espp_ota", "ota")
     from espp_ota.client import OtaClient  # type: ignore
 
     image = open(args.binary, "rb").read()
+    cores = None if args.no_cores else _core_files(args.binary, image)
     link = _open(args)
     serial = link.serial  # (the updater and the new firmware are this same device)
     try:
+        if cores:
+            _push_core_files(Control(link), cores)
         if "updater" not in link.product.lower():
             print("rebooting into the updater ...")
             Control(link).enter_updater()
@@ -458,8 +513,11 @@ def cmd_ota(args) -> int:
             try:
                 link.open(5)
                 if "updater" not in link.product.lower():
-                    st = Control(link).status()
+                    c = Control(link)
+                    st = c.status()
                     print(f"up: {st['firmware']} ({st['built']}, elf {st.get('elf_sha256', '?')}) on {st['partition']}")
+                    if cores and cores["elf_sha256"].startswith(st.get("elf_sha256", "-")):
+                        _prune_core_files(c, cores)
                     link.close()
                     return 0
                 link.close()
@@ -590,6 +648,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("ota", help="flash a new app (build/<app>.bin) over USB")
     s.add_argument("binary")
     s.add_argument("--wait", type=float, default=90, help="seconds to wait for it to come up (0 = do not)")
+    s.add_argument("--no-cores", action="store_true", help="do not copy the build's core files (cores/) to the card")
     s.set_defaults(fn=cmd_ota)
     return p
 
