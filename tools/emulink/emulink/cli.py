@@ -422,28 +422,37 @@ def cmd_coredump(args) -> int:
 APP_ELF_SHA256_OFFSET = 0xB0
 
 
+def _read_cores(folder: str) -> dict:
+    """A build's cores/cores.json (tools/overlay_image.py), with "dir" its folder."""
+    manifest = os.path.join(folder, "cores.json")
+    m = json.load(open(manifest))
+    m["dir"] = folder
+    m["path"] = manifest
+    return m
+
+
 def _core_files(binary: str, image: bytes) -> Optional[dict]:
     """The game cores' files the build wrote next to the app (cores/cores.json,
     tab5-emu: their code runs from the SD card), checked to be the same
     build's; None if it has none."""
-    manifest = os.path.join(os.path.dirname(os.path.abspath(binary)), "cores", "cores.json")
-    if not os.path.exists(manifest):
+    folder = os.path.join(os.path.dirname(os.path.abspath(binary)), "cores")
+    if not os.path.exists(os.path.join(folder, "cores.json")):
         return None
-    m = json.load(open(manifest))
+    m = _read_cores(folder)
     sha = image[APP_ELF_SHA256_OFFSET:APP_ELF_SHA256_OFFSET + 32].hex()
     if sha != m["elf_sha256"]:
-        raise ValueError(f"{manifest} is another build's (ELF {m['elf_sha256'][:8]}, the image's {sha[:8]})")
-    m["dir"] = os.path.dirname(manifest)
+        raise ValueError(f"{m['path']} is another build's (ELF {m['elf_sha256'][:8]}, the image's {sha[:8]})")
     return m
 
 
-def _push_core_files(c: Control, cores: dict) -> None:
+def _push_core_files(c: Control, cores: dict, force: bool = False) -> None:
     """Copy the core files into their folder on the card (cores/<ELF SHA-256
     prefix>: the running firmware keeps its own), skipping files already
-    there at their size (the firmware checks each one's CRC when it loads it)."""
+    there at their size (the firmware checks each one's CRC when it loads
+    it; `force` copies those too, for a damaged one)."""
     card_dir = cores["card_dir"]
     c.mkdir(card_dir)
-    there = {e["name"]: e["size"] for e in c.ls(card_dir) if not e["dir"]}
+    there = {} if force else {e["name"]: e["size"] for e in c.ls(card_dir) if not e["dir"]}
     start, pushed = time.monotonic(), 0
     for f in cores["files"]:
         local = os.path.join(cores["dir"], f["file"])
@@ -465,6 +474,30 @@ def _prune_core_files(c: Control, cores: dict) -> None:
         if e["dir"] and e["name"] != keep:
             c.rm(f"{parent}/{e['name']}")
             print(f"core files: removed {parent}/{e['name']} (another build's)")
+
+
+def cmd_cores(args) -> int:
+    """Copy a build's core files to the card for the firmware the device runs
+    (after idf.py flash, or an update made without them), then delete the
+    other builds' core folders."""
+    folder = args.build
+    if not os.path.exists(os.path.join(folder, "cores.json")):
+        folder = os.path.join(folder, "cores")
+    if not os.path.exists(os.path.join(folder, "cores.json")):
+        raise ValueError(f"no cores.json in {args.build} or {folder} (a tab5-emu build writes build/cores/)")
+    cores = _read_cores(folder)
+    with _open(args) as link:
+        c = Control(link)
+        st = c.status()
+        running = st.get("elf_sha256") or ""
+        if not running or not cores["elf_sha256"].startswith(running):
+            raise ValueError(f"{cores['path']} is another build's (ELF {cores['elf_sha256'][:8]}); "
+                             f"the device runs ELF {running[:8] or '?'}")
+        if st.get("cores") and st["cores"]["dir"] != "/sdcard/" + cores["card_dir"]:
+            raise ValueError(f"the device wants its core files in {st['cores']['dir']}, not {cores['card_dir']}")
+        _push_core_files(c, cores, force=args.force)
+        _prune_core_files(c, cores)
+    return 0
 
 
 def cmd_ota(args) -> int:
@@ -645,6 +678,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("-o", "--output", help="save the raw core dump")
     s.add_argument("--erase", action="store_true")
     s.set_defaults(fn=cmd_coredump)
+    s = sub.add_parser("cores", help="copy a build's game core files (build/cores) to the card, for the firmware running")
+    s.add_argument("build", help="the build folder (or its cores/ folder)")
+    s.add_argument("--force", action="store_true", help="copy every file, also those already there at their size")
+    s.set_defaults(fn=cmd_cores)
     s = sub.add_parser("ota", help="flash a new app (build/<app>.bin) over USB")
     s.add_argument("binary")
     s.add_argument("--wait", type=float, default=90, help="seconds to wait for it to come up (0 = do not)")

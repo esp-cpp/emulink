@@ -115,13 +115,13 @@ public:
   static constexpr uint8_t kModule = 0x20;
   static constexpr const char *kProtocol = "emu.control";
   // 2: in-memory screenshots, 3: console filter, launcher screenshots, 4: settings, boxart / console keys in the list,
-  // 5: touch
-  static constexpr uint16_t kProtocolVersion = 5;
+  // 5: touch, 6: launch_error and cores in STATUS
+  static constexpr uint16_t kProtocolVersion = 6;
   /// TOUCH: the fingers byte's flag for coordinates in the game's frame
   static constexpr uint8_t kTouchInFrame = 0x80;
 
   enum class Type : uint8_t {
-    STATUS = 0x01,     ///< () -> {state, rom, platform, console, heap, uptime, ...}
+    STATUS = 0x01,     ///< () -> {state, rom, platform, console, heap, uptime, launch_error, cores, ...}
     LIST_ROMS = 0x02,  ///< (offset: text) -> {total, roms: [{name, path, platform, console, key, boxart}]}
     LAUNCH = 0x03,     ///< (rom path or part of a name / path) -> {rom}
     QUIT = 0x04,       ///< ()
@@ -192,9 +192,27 @@ public:
     carts_set_++; // (status()'s fps window starts over)
     // what the game reads while it runs (see in_use_by_game())
     game_rom_ = cart ? normal_path(cart->rom_info().rom_path) : std::string();
+    if (cart) launch_error_.clear();
     game_folder_ = cart && cart->uses_rom_folder()
         ? normal_path(std::filesystem::path(cart->rom_info().rom_path).parent_path().string())
         : std::string();
+  }
+
+  /// Firmware that keeps code on the SD card (tab5-emu: its game cores, in
+  /// files only this build can use) says where and how many files: STATUS
+  /// reports them as cores: {dir, files} (else null), for the hosts to copy
+  /// the build's files there.
+  void set_core_files(const std::string &dir, int files) {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    core_dir_ = dir;
+    core_files_ = files;
+  }
+
+  /// The main loop tells us a game did not start (no cart): STATUS reports
+  /// `message` as launch_error until the next launch.
+  void set_launch_error(const std::string &message) {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    launch_error_ = message;
   }
 
   void handle(const espp::stream_frame::Frame &frame) {
@@ -279,6 +297,7 @@ public:
         // (the PC has the card: the ROM is not there to load)
         if ((drive = BoxEmu::get().usb_msc_host_has_card())) return;
         found = select(match) && (gui_.ready_to_play(true), true);
+        if (found) set_launch_error(""); // (from here on: this launch's)
       }, std::chrono::seconds(2));
       if (drive) fail("the PC has the SD card (emulink drive off)");
       else if (!found) fail(fmt::format("no game matches '{}'", match));
@@ -779,7 +798,7 @@ protected:
   }
 
   std::string status() {
-    std::string rom, platform, console;
+    std::string rom, platform, console, launch_error, cores = "null";
     bool in_game = false;
     uint32_t frames = 0;
     float fps = 0.0f;
@@ -794,6 +813,8 @@ protected:
         console = console_info(console_of(info.platform)).name;
         frames = cart_->game_frames();
       }
+      launch_error = launch_error_;
+      if (core_files_) cores = fmt::format("{{\"dir\":{},\"files\":{}}}", quote(core_dir_), core_files_);
       // fps: the frames shown per second, over at least a second (whoever
       // asks how often), restarted for each game. Not get_fps(), the cores'
       // frame statistic, which counts busy time only (and on the Tab5 the
@@ -818,7 +839,8 @@ protected:
                        "\"uptime_ms\":{},\"internal_free\":{},\"internal_largest\":{},\"internal_min_free\":{},"
                        "\"psram_free\":{},\"psram_largest\":{},\"psram_min_free\":{},\"dma_free\":{},"
                        "\"dma_largest\":{},\"firmware\":{},\"built\":{},"
-                       "\"partition\":{},\"elf_sha256\":{},\"reset_reason\":{},\"last_panic\":{},\"filter\":{}}}",
+                       "\"partition\":{},\"elf_sha256\":{},\"reset_reason\":{},\"last_panic\":{},\"filter\":{},"
+                       "\"launch_error\":{},\"cores\":{}}}",
                        in_game ? "game" : "menu", quote(rom), platform, quote(console), frames,
                        shown, BoxEmu::get().frames_dropped(), fps,
                        BoxEmu::get().usb_msc_host_has_card(), esp_timer_get_time() / 1000,
@@ -831,7 +853,7 @@ protected:
                        heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL), quote(app->version),
                        quote(fmt::format("{} {}", app->date, app->time)), quote(running ? running->label : ""),
                        quote(elf_sha256()), (int)esp_reset_reason(), quote(DevLink::last_panic()),
-                       quote(filter_key()));
+                       quote(filter_key()), quote(launch_error), cores);
   }
 
   /// The launcher's console filter: its console's key, empty for all.
@@ -964,6 +986,9 @@ protected:
   Cart *cart_{nullptr};
   std::string game_rom_;    ///< the running game's ROM (normal_path())
   std::string game_folder_; ///< the folder it reads as it runs, if any
+  std::string launch_error_; ///< why the last launch did not start (set_launch_error)
+  std::string core_dir_;     ///< set_core_files()
+  int core_files_{0};
   // the screenshot being read: the held game's frame buffer
   std::mutex shot_mutex_;
   std::condition_variable shot_cv_;

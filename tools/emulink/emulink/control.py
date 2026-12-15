@@ -130,9 +130,12 @@ class Control:
                 return out
 
     def launch(self, match: str, wait: bool = True, timeout_s: float = 60.0) -> str:
+        """Start the first game matching `match` (a path or part of a name);
+        with `wait`, until it runs. A game that does not start (the device
+        reports launch_error, protocol 6) raises ControlError with its reason."""
         rom = self._call(LAUNCH, match.encode())["rom"]
         if wait:
-            self.wait_state("game", timeout_s)
+            self.wait_state("game", timeout_s, launch=True)
         return rom
 
     def quit(self, wait: bool = True, timeout_s: float = 30.0) -> None:
@@ -140,13 +143,17 @@ class Control:
         if wait:
             self.wait_state("menu", timeout_s)
 
-    def wait_state(self, state: str, timeout_s: float = 60.0) -> dict:
+    def wait_state(self, state: str, timeout_s: float = 60.0, launch: bool = False) -> dict:
+        """Wait for STATUS's state; with `launch` (after LAUNCH) a launch_error
+        ends the wait (the game did not start)."""
         deadline = time.monotonic() + timeout_s
         while True:
             try:
                 st = self.status()
                 if st["state"] == state:
                     return st
+                if launch and st.get("launch_error"):
+                    raise ControlError(st["launch_error"])
             except LinkError:
                 pass  # busy (e.g. a game loading)
             if time.monotonic() > deadline:

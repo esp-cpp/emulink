@@ -45,7 +45,17 @@ python -m emulink tap 640 360           # touch (screen pixels)
 python -m emulink drag --frame 100 90 200 90 --ms 400   # in screenshot pixels
 python -m emulink screenshot -o shot.png
 python -m emulink ota build/app.bin     # the firmware, through the updater
+python -m emulink cores build           # tab5-emu: the build's game core files, to the SD card
 ```
+
+tab5-emu keeps its game cores' code on the SD card, in files that only the
+build that made them can load (`build/cores/`, listed in `cores.json`; on the
+card `/sdcard/cores/<the first 8 hex digits of the ELF SHA-256>/`).
+`emulink ota` copies a build's files before the update and deletes other
+builds' folders after it; `emulink cores` does that for the firmware already
+running. STATUS reports where they go (`cores: {dir, files}`, null for a
+firmware without them), and why a game did not start (`launch_error`), which
+`emulink launch` fails with.
 
 `--serial tab5-emu` / `--serial esp-box-emu` picks one when both are plugged in.
 
