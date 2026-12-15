@@ -107,7 +107,27 @@ export function parseManifest(input) {
   });
   files.sort((a, b) => a.offset - b.offset);
   const str = (v) => (typeof v === "string" ? v.trim() : "");
-  return { version: m.version.trim(), commit: str(m.commit), built: str(m.built), project: str(m.project), chip, files };
+  return { version: m.version.trim(), commit: str(m.commit), built: str(m.built), project: str(m.project), chip, files,
+           cores: parseCores(m.cores) };
+}
+
+/**
+ * A manifest's game core files (tab5-emu: code it loads from the SD card, in
+ * files only its own build can use), or null if it has none:
+ * { elf_sha256, files: [{ path: "cores/<name>", file: "<name>", size }] }.
+ */
+function parseCores(c) {
+  if (c == null) return null;
+  if (typeof c !== "object" || Array.isArray(c)) throw new Error("manifest.json's cores is not an object");
+  if (typeof c.elf_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(c.elf_sha256)) throw new Error("manifest.json's cores names no ELF SHA-256");
+  if (!Array.isArray(c.files) || !c.files.length) throw new Error("manifest.json's cores lists no files");
+  const files = c.files.map((f, i) => {
+    const m = f && typeof f.path === "string" && /^cores\/([A-Za-z0-9_][A-Za-z0-9._-]*)$/.exec(f.path);
+    if (!m || m[1].includes("..")) throw new Error("manifest.json's core file #" + (i + 1) + " is not cores/<a plain file name>");
+    if (!Number.isInteger(f.size) || f.size <= 0) throw new Error("manifest.json's core file " + f.path + " has no size");
+    return { path: f.path, file: m[1], size: f.size };
+  });
+  return { elf_sha256: c.elf_sha256, files };
 }
 
 /**

@@ -151,6 +151,7 @@ async function disconnect() {
   }
   releasePad();
   clearDeviceCaches();
+  cores.reset();
   if (link) { link.onclose = null; await link.close(); }
   $("connectBtn").hidden = false; $("disconnectBtn").hidden = true;
   showTab(state.tab); // (the welcome, or the full flash, which works without the link)
@@ -235,6 +236,9 @@ function renderStatus(prev) {
   if (st.usb_drive) setPill("warn", "SD card on the PC");
   else if (st.state === "game") setPill("playing", "Playing " + (rom?.name || basename(st.rom)));
   else setPill("ok", "In the launcher");
+  // a game that did not start (from here or the device's own launcher)
+  if (prev && st.launch_error && st.launch_error !== prev.launch_error) toast(st.launch_error, true);
+  cores.onStatus(st, prev);
 
   $("nowState").textContent = st.state === "game" ? "Playing" : "In the launcher";
   $("nowGame").textContent = st.state === "game" ? (rom?.name || basename(st.rom)) : "No game running";
@@ -996,6 +1000,7 @@ const flash = (() => {
         },
       });
       flashed = imagesFrom === "published" ? manifest : "your files";
+      cores.copyAfterFlash(imagesFrom === "published" ? manifest : null); // (once it runs: tab5-emu)
       phase = "idle";
       progressRow(1, `Done in ${((Date.now() - t0) / 1000).toFixed(0)} s`);
       note("ok", "Full flash done: every image was written and verified, and the emulator is restarting into it. The page connects to it again when it is back (a few seconds); if it does not come back, reset or replug it.");
@@ -1101,6 +1106,186 @@ const flash = (() => {
     },
     // the link drop step 1 asked for: true once
     takeLinkLoss() { const e = expectLoss; expectLoss = false; return e; },
+  };
+})();
+
+// ------------------------------------------------------------- core files --
+// tab5-emu keeps its game cores' code on the SD card, in files that only the
+// build which made them can load: STATUS's cores is {dir, files} (the folder,
+// /sdcard/cores/<the first 8 hex digits of the firmware's ELF SHA-256>, and
+// how many files it needs there), null for a firmware without them. After an
+// update or a full flash the new build's files are copied there: the build
+// published next to this page (its manifest's cores, when they are the
+// running firmware's), or a build's cores/ folder (its cores.json lists them).
+// Then the other builds' folders go (no other firmware runs on the device).
+const cores = (() => {
+  let checkedFor = "";     // the firmware (elf_sha256) the card was checked for
+  let present = null;      // Map(file name -> size) in its folder; null: not checked
+  let published = null;    // the published build's {elf_sha256, files: [{file, size, url}]}, if the running one
+  let publishedText = "—";
+  let picked = null;       // a chosen cores folder: {elf_sha256, files: [{file, size, blob}]}
+  let auto = null;         // a published manifest just flashed: copy its files once it runs
+  let checking = false, copying = false;
+  const errText = (e) => (e && e.message) || String(e);
+  const fits = (src, st) => !!(src && st?.elf_sha256 && src.elf_sha256.startsWith(st.elf_sha256));
+  // a parsed manifest's (parseManifest, with its url) core files to copy
+  const source = (m) => m?.cores ? { elf_sha256: m.cores.elf_sha256, version: m.version,
+    files: m.cores.files.map((f) => ({ file: f.file, size: f.size, url: new URL(f.path, m.url).href })) } : null;
+
+  function note(cls, text) {
+    const n = $("coresNote");
+    n.hidden = !text; n.className = "note" + (cls ? " " + cls : ""); n.textContent = text || "";
+  }
+  function progress(n, total, text) {
+    $("coresProgressRow").hidden = n == null;
+    if (n == null) return;
+    $("coresProgress").max = total || 1; $("coresProgress").value = n; $("coresProgressText").textContent = text;
+  }
+
+  // the files the running firmware needs that are not on the card at their
+  // size; null when which ones is not known (no source for this firmware)
+  function missing(st) {
+    const src = fits(picked, st) ? picked : fits(published, st) ? published : null;
+    if (!present) return null;
+    if (src) return src.files.filter((f) => present.get(f.file) !== f.size);
+    const n = [...present.keys()].filter((f) => f.endsWith(".bin")).length;
+    return n >= st.cores.files ? [] : null;
+  }
+
+  async function check() {
+    const st = state.status;
+    if (checking || copying || !st?.cores || !state.ctl) return;
+    checking = true; render();
+    try {
+      checkedFor = st.elf_sha256;
+      let entries = [];
+      try { entries = await state.ctl.ls(st.cores.dir); } catch (_) {} // (no folder yet)
+      present = new Map(entries.filter((e) => !e.dir).map((e) => [e.name, e.size]));
+      published = null;
+      try {
+        if (location.protocol === "file:") throw new Error("the page was opened from a file");
+        const url = new URL(MANIFEST_PATH, location.href).href;
+        const res = await fetch(url, { cache: "no-store" });
+        if (!res.ok) throw new Error(res.status === 404 ? "no build is published next to this page" : "HTTP " + res.status);
+        const src = source(Object.assign(parseManifest(await res.text()), { url }));
+        if (!src) publishedText = "the published build has no core files";
+        else {
+          publishedText = fits(src, st) ? `${src.version}: this firmware's` : `${src.version}: another build's (not this firmware's)`;
+          if (fits(src, st)) published = src;
+        }
+      } catch (e) { publishedText = errText(e); }
+    } finally { checking = false; render(); }
+    if (auto && fits(auto, state.status)) { const a = auto; auto = null; copy(a); }
+  }
+
+  async function copy(src) {
+    const st = state.status;
+    if (copying || !st?.cores || !state.ctl) return;
+    if (!fits(src, st)) { note("err", "These core files are another build's, not this firmware's."); return; }
+    const dir = st.cores.dir;
+    const todo = src.files.filter((f) => present?.get(f.file) !== f.size);
+    const total = todo.reduce((a, f) => a + f.size, 0);
+    copying = true; note("", ""); render();
+    const t0 = Date.now();
+    try {
+      if (todo.length) await state.ctl.mkdir(dir);
+      let done = 0;
+      for (const [i, f] of todo.entries()) {
+        const what = `${f.file} (${i + 1} of ${todo.length})`;
+        let data;
+        if (f.blob) data = new Uint8Array(await f.blob.arrayBuffer());
+        else {
+          progress(done, total, "Downloading " + what);
+          const res = await fetch(f.url, { cache: "no-store" });
+          if (!res.ok) throw new Error(`${f.file} is not published (HTTP ${res.status})`);
+          data = new Uint8Array(await res.arrayBuffer());
+        }
+        if (data.length !== f.size) throw new Error(`${f.file} is ${data.length} bytes, not the ${f.size} listed`);
+        await state.ctl.writeFile(dir + "/" + f.file, data, (n) => {
+          const sec = (Date.now() - t0) / 1000;
+          progress(done + n, total, `Copying ${what} · ${Math.round((100 * (done + n)) / total)}%` + (sec > 1 ? ` · ${((done + n) / 1024 / sec).toFixed(0)} KiB/s` : ""));
+        });
+        done += f.size;
+      }
+      // the other builds' folders (only this firmware's files load)
+      const parent = dir.slice(0, dir.lastIndexOf("/")), removed = [];
+      for (const e of await state.ctl.ls(parent)) {
+        if (e.dir && parent + "/" + e.name !== dir) { await state.ctl.rm(parent + "/" + e.name); removed.push(e.name); }
+      }
+      progress(null);
+      note("ok", (todo.length ? `Copied ${todo.length} core file${todo.length === 1 ? "" : "s"} (${fmtBytes(total)}) in ${((Date.now() - t0) / 1000).toFixed(0)} s.` : "The core files were already there.") +
+                 (removed.length ? ` Removed other builds' folders: ${removed.join(", ")}.` : ""));
+    } catch (e) {
+      progress(null);
+      note("err", "Copying the core files failed: " + errText(e) + ". Try again: the files already copied are kept.");
+    } finally {
+      copying = false; present = null;
+      await check();
+    }
+  }
+
+  async function pick(list) {
+    const files = [...list];
+    const json = files.find((f) => f.name === "cores.json");
+    if (!json) { note("err", "That folder has no cores.json: choose a build's cores folder (build/cores)."); return; }
+    try {
+      const m = JSON.parse(await json.text());
+      const byName = new Map(files.map((f) => [f.name, f]));
+      if (typeof m.elf_sha256 !== "string" || !Array.isArray(m.files)) throw new Error("its cores.json lists no files");
+      const bad = m.files.filter((f) => typeof f?.file !== "string" || !/^[A-Za-z0-9_][A-Za-z0-9._-]*$/.test(f.file) || f.file.includes(".."));
+      if (bad.length) throw new Error("its cores.json names a file that is not a plain file name");
+      const lacking = m.files.filter((f) => !byName.has(f.file)).map((f) => f.file);
+      if (lacking.length) throw new Error("the folder lacks " + lacking.join(", "));
+      picked = { elf_sha256: m.elf_sha256, files: m.files.map((f) => ({ file: f.file, size: byName.get(f.file).size, blob: byName.get(f.file) })) };
+    } catch (e) { note("err", "Cannot use that folder: " + errText(e) + "."); return; }
+    if (!fits(picked, state.status)) {
+      note("err", `That folder is another build's core files (ELF ${picked.elf_sha256.slice(0, 8)}); this firmware is ${state.status?.elf_sha256?.slice(0, 8) || "?"}.`);
+      picked = null;
+      return;
+    }
+    const todo = missing(state.status) || picked.files;
+    if (!todo.length) { note("ok", "These core files are on the card already."); return; }
+    copy(picked);
+  }
+
+  function render() {
+    const st = state.status;
+    const on = !!st?.cores;
+    $("coresCard").hidden = !on;
+    const lack = on ? missing(st) : [];
+    $("coresAlert").hidden = !on || checking || copying || !present || (lack && !lack.length);
+    if (!on) return;
+    $("coresDir").textContent = st.cores.dir;
+    $("coresState").textContent = checking ? "checking…" : copying ? "copying…" : !present ? "not checked yet"
+      : lack === null ? `${[...present.keys()].filter((f) => f.endsWith(".bin")).length} of ${st.cores.files} files`
+      : !lack.length ? `all ${st.cores.files} files` : `${lack.length} of ${st.cores.files} files missing or incomplete: ${lack.map((f) => f.file).join(", ")}`;
+    $("coresPublished").textContent = publishedText;
+    $("coresAlertText").textContent = `This firmware's game core files are not all on the SD card (${st.cores.dir}): games of the consoles they are for cannot start. Copy them from the published build or your build's cores folder.`;
+    $("coresCopyBtn").hidden = !published || (lack && !lack.length);
+    $("coresCopyBtn").disabled = $("coresCheckBtn").disabled = checking || copying;
+    $("coresPickBtn").classList.toggle("disabled", copying);
+    $("coresPick").disabled = copying;
+  }
+
+  return {
+    init() {
+      $("coresCopyBtn").onclick = async () => {
+        const lack = missing(state.status) || published.files;
+        const bytes = lack.reduce((a, f) => a + f.size, 0);
+        if (await confirmModal("Copy the core files?", `Copies ${lack.length} files (${fmtBytes(bytes)}) of the published ${published.version} to ${state.status.cores.dir}, then deletes the other builds' core folders on the card.`, "Copy")) copy(published);
+      };
+      $("coresCheckBtn").onclick = () => { present = null; check(); };
+      $("coresPick").onchange = (e) => { pick(e.target.files); e.target.value = ""; };
+    },
+    onStatus(st, prev) {
+      if (!st.cores) { render(); return; }
+      // a new firmware, or the card back from the PC: look again
+      if (st.elf_sha256 !== checkedFor || (prev?.usb_drive && !st.usb_drive)) { present = null; check(); }
+      else render();
+    },
+    reset() { checkedFor = ""; present = null; published = null; picked = null; render(); },
+    /** A published build was just flashed: copy its core files when it runs. */
+    copyAfterFlash(manifest) { auto = source(manifest); },
   };
 })();
 
@@ -1220,6 +1405,7 @@ function init() {
   $("serialBtn").onclick = () => openSerial();
   $("welcomeFlashBtn").onclick = () => showTab("flash");
   flash.init();
+  cores.init();
   $("logFilter").oninput = () => renderLog();
   $("clearLogBtn").onclick = () => { logLines = []; $("log").replaceChildren(); };
   $("saveLogBtn").onclick = () => download(`console-${Date.now()}.log`, logLines.join("\n"), "text/plain");

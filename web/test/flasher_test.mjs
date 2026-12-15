@@ -67,6 +67,23 @@ await test("parseManifest", () => {
   assert.throws(() => parseManifest({ version: "v1", chip: "esp32p4", files: [{ offset: 0, path: "a.bin" }, { offset: 0, path: "b.bin" }] }), /twice/);
 });
 
+await test("parseManifest: the game core files (tab5-emu)", () => {
+  const base = { version: "v2", chip: "esp32p4", files: [{ offset: 0x20000, path: "tab5-emu.bin" }] };
+  const sha = "8197582860".padEnd(64, "0");
+  assert.equal(parseManifest(base).cores, null);
+  const m = parseManifest({ ...base, cores: { card_dir: "cores/81975828", elf_sha256: sha,
+    files: [{ path: "cores/nes.bin", size: 90624 }, { path: "cores/tpm.bin", size: 3194368 }] } });
+  assert.equal(m.cores.elf_sha256, sha);
+  assert.deepEqual(m.cores.files.map((f) => [f.file, f.size]), [["nes.bin", 90624], ["tpm.bin", 3194368]]);
+  const bad = (cores) => () => parseManifest({ ...base, cores });
+  assert.throws(bad({ elf_sha256: "123", files: [{ path: "cores/a.bin", size: 1 }] }), /SHA-256/);
+  assert.throws(bad({ elf_sha256: sha, files: [] }), /lists no files/);
+  assert.throws(bad({ elf_sha256: sha, files: [{ path: "a.bin", size: 1 }] }), /plain file name/);
+  assert.throws(bad({ elf_sha256: sha, files: [{ path: "cores/../x.bin", size: 1 }] }), /plain file name/);
+  assert.throws(bad({ elf_sha256: sha, files: [{ path: "cores/a/b.bin", size: 1 }] }), /plain file name/);
+  assert.throws(bad({ elf_sha256: sha, files: [{ path: "cores/a.bin" }] }), /no size/);
+});
+
 await test("localOffsets: flasher_args.json, else the layout", () => {
   const args = JSON.stringify({ flash_files: { "0x2000": "bootloader/bootloader.bin", "0xd20000": "updater/tab5-emu-updater.bin" } });
   const out = localOffsets([

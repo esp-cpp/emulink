@@ -99,6 +99,11 @@
           <button class="btn" id="driveBtn">Give the SD card to this PC</button>
           <p class="hint">As a USB drive the card belongs to the PC: eject it there before taking it back.</p>
         </article>
+        <article class="card wide warn" id="coresAlert" hidden>
+          <h2>Core files missing</h2>
+          <p id="coresAlertText"></p>
+          <div class="row gap"><button class="btn primary" data-goto="system">Copy them…</button></div>
+        </article>
         <article class="card wide danger" id="panicCard" hidden>
           <h2>Last crash</h2>
           <pre id="panicText"></pre>
@@ -229,6 +234,22 @@
           </div>
           <p class="hint">Download mode is for <code>idf.py flash</code> over USB (the updater, a new partition table...).</p>
         </article>
+        <article class="card wide" id="coresCard" hidden>
+          <h2>Core files</h2>
+          <p class="muted">This firmware keeps its game cores' code on the SD card, in files that only the build that made them can load: <code id="coresDir">—</code>. After an update or a full flash, the new build's files have to be copied there (<code>emulink ota</code> does it; for <code>idf.py flash</code>, <code>emulink cores build</code>).</p>
+          <dl class="kv">
+            <dt>On the card</dt><dd id="coresState">—</dd>
+            <dt>Published</dt><dd id="coresPublished">—</dd>
+          </dl>
+          <div class="row gap">
+            <button class="btn primary" id="coresCopyBtn" hidden>Copy the published build's core files</button>
+            <label class="btn" id="coresPickBtn">Choose a build's cores folder…<input type="file" id="coresPick" webkitdirectory multiple hidden></label>
+            <button class="btn small" id="coresCheckBtn">Check again</button>
+          </div>
+          <p class="hint">The folder is <code>build/cores</code> of a local build, or <code>cores</code> in the CI's <code>firmware-binaries.zip</code>. Other builds' core folders on the card are deleted once this one is complete.</p>
+          <div class="transfer" id="coresProgressRow" hidden><span id="coresProgressText"></span><progress id="coresProgress" max="1" value="0"></progress></div>
+          <p class="note" id="coresNote" hidden></p>
+        </article>
         <article class="card wide">
           <h2>Services on the link</h2>
           <table class="modules" id="modules"><thead><tr><th>Module</th><th>Protocol</th><th></th></tr></thead><tbody></tbody></table>
@@ -242,7 +263,7 @@
       <div class="grid cards">
         <article class="card wide">
           <h2>Full flash</h2>
-          <p class="muted">Writes every image of a build at its flash offset: bootloader, partition table, OTA data, the emulator and its updater. It goes through the chip's ROM download mode, with esptool-js. A firmware update only replaces the emulator; a full flash also brings the bootloader and updater up to date, and repairs an emulator that no longer starts. The SD card (games, saves, settings) is not touched, and neither is the NVS partition.</p>
+          <p class="muted">Writes every image of a build at its flash offset: bootloader, partition table, OTA data, the emulator and its updater. It goes through the chip's ROM download mode, with esptool-js. A firmware update only replaces the emulator; a full flash also brings the bootloader and updater up to date, and repairs an emulator that no longer starts. The SD card (games, saves, settings) is not touched, and neither is the NVS partition; on tab5-emu, the published build's game core files are copied to the card once the emulator is back.</p>
           <dl class="kv">
             <dt>Published</dt><dd id="flashOffered">not checked yet</dd>
             <dt>Images</dt><dd id="flashFiles">—</dd>

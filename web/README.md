@@ -7,7 +7,8 @@ Edge offers it when the emulator is plugged in. It talks to the device's link
 (the CDC port, with Web Serial).
 
 - **Dashboard**: what runs, frame rate, memory, firmware, uptime, last crash,
-  and the SD card's USB drive mode.
+  the SD card's USB drive mode, and a warning when the firmware's game core
+  files are not all on the card (tab5-emu).
 - **Screen**: the game's (or the launcher's) screen, live, with an on-screen
   controller (or the keyboard), save states and quit. The screen is a touch
   screen too: click or drag on it to touch the device's screen there.
@@ -20,6 +21,8 @@ Edge offers it when the emulator is plugged in. It talks to the device's link
 - **System**: chip, partitions, reset reason, the services on the link,
   restart (or into download mode), and the firmware update (the updater with
   the espp OTA console). The generic services open in their espp web apps.
+  **Core files** (tab5-emu, see below) copies the running firmware's game
+  core files to the SD card.
 - **Full flash**: every image of a build written through the chip's ROM
   download mode (see below). It also works without a connection, for an
   emulator that no longer starts.
@@ -37,7 +40,8 @@ full flash writes every image of a build at its flash offset: bootloader,
 partition table, OTA data, the emulator and its updater. That brings the
 bootloader and updater up to date, and repairs an emulator that no longer
 starts. The chip is never erased as a whole: NVS and the core dump stay, and
-the SD card is not touched.
+the SD card is not touched, except that a published build's core files
+(below) are copied to it once the emulator is back.
 
 1. **Full flash…**: the images are fetched and checked, then the emulator is
    asked (system module) to restart into its ROM download mode. The link
@@ -54,7 +58,9 @@ The images come from:
 - **The published build**: `firmware/latest/manifest.json` next to the page,
   with the `.bin` files beside it.
   - Format: `{"version", "project", "chip", "commit", "built", "note",
-    "files": [{"offset", "path", "role"}]}`.
+    "files": [{"offset", "path", "role"}], "cores"}`; `cores` (tab5-emu) is
+    `{"card_dir", "elf_sha256", "files": [{"path": "cores/<core>.bin",
+    "size"}]}`.
   - Each emulator's Pages workflow publishes its latest main build there.
 - **Your own build's files**: its `.bin` files and `flasher_args.json`, which
   gives their offsets.
@@ -108,3 +114,24 @@ use the link at a time: close `emulink` first.
 
 The pages workflow (`.github/workflows/pages.yml`) publishes this folder
 on a push to main.
+
+## Core files
+
+tab5-emu keeps its game cores' code on the SD card, in files that only the
+build which made them can load: `/sdcard/cores/<the first 8 hex digits of
+the firmware's ELF SHA-256>/<core>.bin`. STATUS's `cores` is `{dir, files}`
+(that folder, and how many files the firmware needs there), null for a
+firmware without core files, which hides all of this.
+
+When the page connects (and when the card comes back from the PC), it lists
+that folder and compares it with the files it knows for the running
+firmware: the published build's (the manifest's `cores`, when its
+`elf_sha256` is the firmware's), or a build's `cores` folder chosen on the
+System tab (its `cores.json` lists them; `build/cores`, or `cores` in the
+CI's `firmware-binaries.zip`). Missing files, or files of another size, are
+copied over the link, and then the other builds' folders under
+`/sdcard/cores` are deleted. A full flash of the published build copies its
+files by itself once the emulator runs it.
+
+STATUS's `launch_error` says why the last game did not start (its core file
+missing or damaged, say): the page shows it as an error toast.
