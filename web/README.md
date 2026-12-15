@@ -119,19 +119,21 @@ on a push to main.
 
 tab5-emu keeps its game cores' code on the SD card, in files that only the
 build which made them can load: `/sdcard/cores/<the first 8 hex digits of
-the firmware's ELF SHA-256>/<core>.bin`. STATUS's `cores` is `{dir, files}`
-(that folder, and how many files the firmware needs there), null for a
-firmware without core files, which hides all of this.
+the firmware's ELF SHA-256>/<core>.bin`. STATUS's `cores` is `{dir, files:
+{name: size}}` (that folder, and the files the firmware needs there), null
+for a firmware without core files, which hides all of this.
 
 When the page connects (and when the card comes back from the PC), it lists
-that folder and compares it with the files it knows for the running
-firmware: the published build's (the manifest's `cores`, when its
-`elf_sha256` is the firmware's), or a build's `cores` folder chosen on the
-System tab (its `cores.json` lists them; `build/cores`, or `cores` in the
-CI's `firmware-binaries.zip`). Missing files, or files of another size, are
-copied over the link, and then the other builds' folders under
-`/sdcard/cores` are deleted. A full flash of the published build copies its
-files by itself once the emulator runs it.
+that folder and compares it with those files: a missing file, or one of
+another size, is reported (with the card on the PC, or the listing failing,
+it says the card could not be checked, and tries again a few seconds later).
+They are copied over the link from the published build (the manifest's
+`cores`, when its `elf_sha256` is the firmware's), or from a build's `cores`
+folder chosen on the System tab (its `cores.json` lists them; `build/cores`,
+or `cores` in the CI's `firmware-binaries.zip`). Then the other builds'
+folders under `/sdcard/cores` are deleted. A full flash of the published
+build copies its files by itself once the emulator runs it.
 
 STATUS's `launch_error` says why the last game did not start (its core file
-missing or damaged, say): the page shows it as an error toast.
+missing or damaged, say), and `launch_failures` counts the failures: the page
+shows each new one as an error toast.

@@ -53,9 +53,12 @@ build that made them can load (`build/cores/`, listed in `cores.json`; on the
 card `/sdcard/cores/<the first 8 hex digits of the ELF SHA-256>/`).
 `emulink ota` copies a build's files before the update and deletes other
 builds' folders after it; `emulink cores` does that for the firmware already
-running. STATUS reports where they go (`cores: {dir, files}`, null for a
-firmware without them), and why a game did not start (`launch_error`), which
-`emulink launch` fails with.
+running; on a device that is in the updater already (no file service there)
+`emulink ota` copies them once the new firmware is up. STATUS reports where
+they go and which files the firmware needs (`cores: {dir, files: {name:
+size}}`, null for a firmware without them), and why the last game did not
+start (`launch_error`, with `launch_failures` counting them), which `emulink
+launch` fails with.
 
 `--serial tab5-emu` / `--serial esp-box-emu` picks one when both are plugged in.
 

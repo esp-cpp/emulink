@@ -121,7 +121,7 @@ public:
   static constexpr uint8_t kTouchInFrame = 0x80;
 
   enum class Type : uint8_t {
-    STATUS = 0x01,     ///< () -> {state, rom, platform, console, heap, uptime, launch_error, cores, ...}
+    STATUS = 0x01,     ///< () -> {state, rom, platform, console, heap, uptime, launch_error, launch_failures, cores, ...}
     LIST_ROMS = 0x02,  ///< (offset: text) -> {total, roms: [{name, path, platform, console, key, boxart}]}
     LAUNCH = 0x03,     ///< (rom path or part of a name / path) -> {rom}
     QUIT = 0x04,       ///< ()
@@ -198,21 +198,28 @@ public:
         : std::string();
   }
 
-  /// Firmware that keeps code on the SD card (tab5-emu: its game cores, in
-  /// files only this build can use) says where and how many files: STATUS
-  /// reports them as cores: {dir, files} (else null), for the hosts to copy
-  /// the build's files there.
-  void set_core_files(const std::string &dir, int files) {
+  /// Firmware that keeps code on the SD card (the emulators' game cores, in
+  /// files only this build can use) says where, and which files it needs
+  /// there with their sizes: STATUS reports them as cores: {dir, files:
+  /// {name: size}} (else null), for the hosts to check the card and copy the
+  /// build's files there.
+  void set_core_files(const std::string &dir, const std::vector<std::pair<std::string, uint32_t>> &files) {
+    std::string j = fmt::format("{{\"dir\":{},\"files\":{{", quote(dir));
+    for (size_t i = 0; i < files.size(); i++) {
+      j += fmt::format("{}{}:{}", i ? "," : "", quote(files[i].first), files[i].second);
+    }
+    j += "}}";
     std::lock_guard<std::mutex> lk(state_mutex_);
-    core_dir_ = dir;
-    core_files_ = files;
+    cores_json_ = files.empty() ? std::string("null") : j;
   }
 
   /// The main loop tells us a game did not start (no cart): STATUS reports
-  /// `message` as launch_error until the next launch.
+  /// `message` as launch_error until the next launch, and counts the failures
+  /// (launch_failures: a host tells two failures with the same message apart).
   void set_launch_error(const std::string &message) {
     std::lock_guard<std::mutex> lk(state_mutex_);
     launch_error_ = message;
+    if (!message.empty()) launch_failures_++;
   }
 
   void handle(const espp::stream_frame::Frame &frame) {
@@ -798,7 +805,8 @@ protected:
   }
 
   std::string status() {
-    std::string rom, platform, console, launch_error, cores = "null";
+    std::string rom, platform, console, launch_error, cores;
+    uint32_t launch_failures = 0;
     bool in_game = false;
     uint32_t frames = 0;
     float fps = 0.0f;
@@ -814,7 +822,8 @@ protected:
         frames = cart_->game_frames();
       }
       launch_error = launch_error_;
-      if (core_files_) cores = fmt::format("{{\"dir\":{},\"files\":{}}}", quote(core_dir_), core_files_);
+      launch_failures = launch_failures_;
+      cores = cores_json_;
       // fps: the frames shown per second, over at least a second (whoever
       // asks how often), restarted for each game. Not get_fps(), the cores'
       // frame statistic, which counts busy time only (and on the Tab5 the
@@ -840,7 +849,7 @@ protected:
                        "\"psram_free\":{},\"psram_largest\":{},\"psram_min_free\":{},\"dma_free\":{},"
                        "\"dma_largest\":{},\"firmware\":{},\"built\":{},"
                        "\"partition\":{},\"elf_sha256\":{},\"reset_reason\":{},\"last_panic\":{},\"filter\":{},"
-                       "\"launch_error\":{},\"cores\":{}}}",
+                       "\"launch_error\":{},\"launch_failures\":{},\"cores\":{}}}",
                        in_game ? "game" : "menu", quote(rom), platform, quote(console), frames,
                        shown, BoxEmu::get().frames_dropped(), fps,
                        BoxEmu::get().usb_msc_host_has_card(), esp_timer_get_time() / 1000,
@@ -853,7 +862,7 @@ protected:
                        heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL), quote(app->version),
                        quote(fmt::format("{} {}", app->date, app->time)), quote(running ? running->label : ""),
                        quote(elf_sha256()), (int)esp_reset_reason(), quote(DevLink::last_panic()),
-                       quote(filter_key()), quote(launch_error), cores);
+                       quote(filter_key()), quote(launch_error), launch_failures, cores);
   }
 
   /// The launcher's console filter: its console's key, empty for all.
@@ -987,8 +996,8 @@ protected:
   std::string game_rom_;    ///< the running game's ROM (normal_path())
   std::string game_folder_; ///< the folder it reads as it runs, if any
   std::string launch_error_; ///< why the last launch did not start (set_launch_error)
-  std::string core_dir_;     ///< set_core_files()
-  int core_files_{0};
+  uint32_t launch_failures_{0};
+  std::string cores_json_{"null"}; ///< STATUS's cores (set_core_files())
   // the screenshot being read: the held game's frame buffer
   std::mutex shot_mutex_;
   std::condition_variable shot_cv_;

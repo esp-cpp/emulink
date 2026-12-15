@@ -237,7 +237,8 @@ function renderStatus(prev) {
   else if (st.state === "game") setPill("playing", "Playing " + (rom?.name || basename(st.rom)));
   else setPill("ok", "In the launcher");
   // a game that did not start (from here or the device's own launcher)
-  if (prev && st.launch_error && st.launch_error !== prev.launch_error) toast(st.launch_error, true);
+  // (counted: the same game failing twice gives the same message)
+  if (prev && st.launch_error && (st.launch_failures ?? 0) > (prev.launch_failures ?? 0)) toast(st.launch_error, true);
   cores.onStatus(st, prev);
 
   $("nowState").textContent = st.state === "game" ? "Playing" : "In the launcher";
@@ -1110,14 +1111,15 @@ const flash = (() => {
 })();
 
 // ------------------------------------------------------------- core files --
-// tab5-emu keeps its game cores' code on the SD card, in files that only the
-// build which made them can load: STATUS's cores is {dir, files} (the folder,
-// /sdcard/cores/<the first 8 hex digits of the firmware's ELF SHA-256>, and
-// how many files it needs there), null for a firmware without them. After an
-// update or a full flash the new build's files are copied there: the build
-// published next to this page (its manifest's cores, when they are the
-// running firmware's), or a build's cores/ folder (its cores.json lists them).
-// Then the other builds' folders go (no other firmware runs on the device).
+// The emulators keep their game cores' code on the SD card, in files that
+// only the build which made them can load: STATUS's cores is {dir, files:
+// {name: size}} (the folder, /sdcard/cores/<the first 8 hex digits of the
+// firmware's ELF SHA-256>, and the files it needs there), null for a firmware
+// without them. After an update or a full flash the new build's files are
+// copied there: the build published next to this page (its manifest's cores,
+// when they are the running firmware's), or a build's cores/ folder (its
+// cores.json lists them). Then the other builds' folders go (no other
+// firmware runs on the device).
 const cores = (() => {
   let checkedFor = "";     // the firmware (elf_sha256) the card was checked for
   let present = null;      // Map(file name -> size) in its folder; null: not checked
@@ -1126,6 +1128,8 @@ const cores = (() => {
   let picked = null;       // a chosen cores folder: {elf_sha256, files: [{file, size, blob}]}
   let auto = null;         // a published manifest just flashed: copy its files once it runs
   let checking = false, copying = false;
+  let checkError = "";     // why the card could not be checked
+  let retryAt = 0;         // (Date.now()) when to try a failed check again
   const errText = (e) => (e && e.message) || String(e);
   const fits = (src, st) => !!(src && st?.elf_sha256 && src.elf_sha256.startsWith(st.elf_sha256));
   // a parsed manifest's (parseManifest, with its url) core files to copy
@@ -1142,25 +1146,32 @@ const cores = (() => {
     $("coresProgress").max = total || 1; $("coresProgress").value = n; $("coresProgressText").textContent = text;
   }
 
-  // the files the running firmware needs that are not on the card at their
-  // size; null when which ones is not known (no source for this firmware)
+  // the files the running firmware needs ([{file, size}], from STATUS)
+  const wanted = (st) => Object.entries(st?.cores?.files || {}).map(([file, size]) => ({ file, size }));
+  // those not on the card at their size; null while the card is not checked
   function missing(st) {
-    const src = fits(picked, st) ? picked : fits(published, st) ? published : null;
     if (!present) return null;
-    if (src) return src.files.filter((f) => present.get(f.file) !== f.size);
-    const n = [...present.keys()].filter((f) => f.endsWith(".bin")).length;
-    return n >= st.cores.files ? [] : null;
+    return wanted(st).filter((f) => present.get(f.file) !== f.size);
   }
+  // the files of a source the card lacks (only the ones the firmware needs)
+  const toCopy = (src, st) => src.files.filter((f) => (missing(st) || wanted(st)).some((w) => w.file === f.file));
 
   async function check() {
     const st = state.status;
     if (checking || copying || !st?.cores || !state.ctl) return;
-    checking = true; render();
+    checking = true; checkError = ""; present = null; render();
     try {
       checkedFor = st.elf_sha256;
-      let entries = [];
-      try { entries = await state.ctl.ls(st.cores.dir); } catch (_) {} // (no folder yet)
+      if (st.usb_drive) throw new Error("the SD card is on the PC (USB drive)");
+      // (no folder yet: nothing there; any other failure: not checked)
+      const entries = (await state.ctl.stat(st.cores.dir)) ? await state.ctl.ls(st.cores.dir) : [];
       present = new Map(entries.filter((e) => !e.dir).map((e) => [e.name, e.size]));
+    } catch (e) {
+      checkError = errText(e);
+      checkedFor = ""; // (check again, from the next status a few seconds on)
+      retryAt = Date.now() + 5000;
+    }
+    try {
       published = null;
       try {
         if (location.protocol === "file:") throw new Error("the page was opened from a file");
@@ -1175,15 +1186,16 @@ const cores = (() => {
         }
       } catch (e) { publishedText = errText(e); }
     } finally { checking = false; render(); }
-    if (auto && fits(auto, state.status)) { const a = auto; auto = null; copy(a); }
+    if (present && auto && fits(auto, state.status)) { const a = auto; auto = null; copy(a); }
   }
 
   async function copy(src) {
     const st = state.status;
     if (copying || !st?.cores || !state.ctl) return;
     if (!fits(src, st)) { note("err", "These core files are another build's, not this firmware's."); return; }
+    if (!present) { note("err", "The SD card could not be checked" + (checkError ? ": " + checkError : "") + "."); return; }
     const dir = st.cores.dir;
-    const todo = src.files.filter((f) => present?.get(f.file) !== f.size);
+    const todo = toCopy(src, st);
     const total = todo.reduce((a, f) => a + f.size, 0);
     copying = true; note("", ""); render();
     const t0 = Date.now();
@@ -1243,8 +1255,7 @@ const cores = (() => {
       picked = null;
       return;
     }
-    const todo = missing(state.status) || picked.files;
-    if (!todo.length) { note("ok", "These core files are on the card already."); return; }
+    if (present && !toCopy(picked, state.status).length) { note("ok", "These core files are on the card already."); return; }
     copy(picked);
   }
 
@@ -1256,12 +1267,13 @@ const cores = (() => {
     $("coresAlert").hidden = !on || checking || copying || !present || (lack && !lack.length);
     if (!on) return;
     $("coresDir").textContent = st.cores.dir;
-    $("coresState").textContent = checking ? "checking…" : copying ? "copying…" : !present ? "not checked yet"
-      : lack === null ? `${[...present.keys()].filter((f) => f.endsWith(".bin")).length} of ${st.cores.files} files`
-      : !lack.length ? `all ${st.cores.files} files` : `${lack.length} of ${st.cores.files} files missing or incomplete: ${lack.map((f) => f.file).join(", ")}`;
+    const n = wanted(st).length;
+    $("coresState").textContent = checking ? "checking…" : copying ? "copying…"
+      : !present ? (checkError ? "could not be checked: " + checkError : "not checked yet")
+      : !lack.length ? `all ${n} files` : `${lack.length} of ${n} files missing or incomplete: ${lack.map((f) => f.file).join(", ")}`;
     $("coresPublished").textContent = publishedText;
     $("coresAlertText").textContent = `This firmware's game core files are not all on the SD card (${st.cores.dir}): games of the consoles they are for cannot start. Copy them from the published build or your build's cores folder.`;
-    $("coresCopyBtn").hidden = !published || (lack && !lack.length);
+    $("coresCopyBtn").hidden = !published || !lack || !lack.length;
     $("coresCopyBtn").disabled = $("coresCheckBtn").disabled = checking || copying;
     $("coresPickBtn").classList.toggle("disabled", copying);
     $("coresPick").disabled = copying;
@@ -1270,20 +1282,20 @@ const cores = (() => {
   return {
     init() {
       $("coresCopyBtn").onclick = async () => {
-        const lack = missing(state.status) || published.files;
-        const bytes = lack.reduce((a, f) => a + f.size, 0);
-        if (await confirmModal("Copy the core files?", `Copies ${lack.length} files (${fmtBytes(bytes)}) of the published ${published.version} to ${state.status.cores.dir}, then deletes the other builds' core folders on the card.`, "Copy")) copy(published);
+        const todo = toCopy(published, state.status);
+        const bytes = todo.reduce((a, f) => a + f.size, 0);
+        if (await confirmModal("Copy the core files?", `Copies ${todo.length} file${todo.length === 1 ? "" : "s"} (${fmtBytes(bytes)}) of the published ${published.version} to ${state.status.cores.dir}, then deletes the other builds' core folders on the card.`, "Copy")) copy(published);
       };
-      $("coresCheckBtn").onclick = () => { present = null; check(); };
+      $("coresCheckBtn").onclick = () => check();
       $("coresPick").onchange = (e) => { pick(e.target.files); e.target.value = ""; };
     },
     onStatus(st, prev) {
       if (!st.cores) { render(); return; }
-      // a new firmware, or the card back from the PC: look again
-      if (st.elf_sha256 !== checkedFor || (prev?.usb_drive && !st.usb_drive)) { present = null; check(); }
+      // a new firmware, the card back from the PC, or a failed check's retry: look again
+      if ((st.elf_sha256 !== checkedFor && Date.now() >= retryAt) || (prev?.usb_drive && !st.usb_drive)) check();
       else render();
     },
-    reset() { checkedFor = ""; present = null; published = null; picked = null; render(); },
+    reset() { checkedFor = ""; present = null; published = null; picked = null; checkError = ""; retryAt = 0; render(); },
     /** A published build was just flashed: copy its core files when it runs. */
     copyAfterFlash(manifest) { auto = source(manifest); },
   };

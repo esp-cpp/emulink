@@ -504,7 +504,8 @@ def cmd_ota(args) -> int:
     """Flash a new app over USB. On the Tab5 (no second emulator slot) the
     emulator reboots into the updater app first, which takes the image. A
     build with core files (cores/ next to the app) copies those to the card
-    first."""
+    first (or, when the device is in the updater already, which has no file
+    service, once the new firmware is up)."""
     espp_tools.load("espp_ota", "ota")
     from espp_ota.client import OtaClient  # type: ignore
 
@@ -512,8 +513,10 @@ def cmd_ota(args) -> int:
     cores = None if args.no_cores else _core_files(args.binary, image)
     link = _open(args)
     serial = link.serial  # (the updater and the new firmware are this same device)
+    # (the updater app has the OTA and system services only, no card files)
+    cores_after = bool(cores) and "updater" in link.product.lower()
     try:
-        if cores:
+        if cores and not cores_after:
             _push_core_files(Control(link), cores)
         if "updater" not in link.product.lower():
             print("rebooting into the updater ...")
@@ -550,6 +553,8 @@ def cmd_ota(args) -> int:
                     st = c.status()
                     print(f"up: {st['firmware']} ({st['built']}, elf {st.get('elf_sha256', '?')}) on {st['partition']}")
                     if cores and cores["elf_sha256"].startswith(st.get("elf_sha256", "-")):
+                        if cores_after:
+                            _push_core_files(c, cores)
                         _prune_core_files(c, cores)
                     link.close()
                     return 0
@@ -560,6 +565,8 @@ def cmd_ota(args) -> int:
             time.sleep(1)
         print(f"the new firmware did not come up ({last_error})", file=sys.stderr)
         return 1
+    if cores_after:
+        print("core files: not copied (no --wait): run `emulink cores` once the new firmware is up")
     return 0
 
 
