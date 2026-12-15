@@ -30,14 +30,14 @@ function partitionTable(entries) {
 // the Tab5's partitions.csv
 const TAB5_PT = partitionTable([
   ["nvs", 1, 2, 0xa000, 0x6000], ["otadata", 1, 0, 0x10000, 0x2000], ["phy_init", 1, 1, 0x12000, 0x1000],
-  ["ota_0", 0, 0x10, 0x20000, 13 << 20], ["ota_1", 0, 0x11, 0xd20000, 2 << 20], ["coredump", 1, 3, 0xf20000, 0x10000],
+  ["ota_0", 0, 0x10, 0x20000, 14 << 20], ["ota_1", 0, 0x11, 0xe20000, 1 << 20], ["coredump", 1, 3, 0xf20000, 0x10000],
 ]);
 const tab5Files = () => [
   { offset: 0x2000, name: "bootloader.bin", data: image(26432) },
   { offset: 0x9000, name: "partition-table.bin", data: TAB5_PT },
   { offset: 0x10000, name: "ota_data_initial.bin", data: new Uint8Array(0x2000).fill(0xff) },
   { offset: 0x20000, name: "tab5-emu.bin", data: image(9946752) },
-  { offset: 0xd20000, name: "tab5-emu-updater.bin", data: image(499472, { minRev: 0 }) },
+  { offset: 0xe20000, name: "tab5-emu-updater.bin", data: image(499472, { minRev: 0 }) },
 ];
 
 await test("chipKey / parseOffset / describePort", () => {
@@ -85,7 +85,7 @@ await test("parseManifest: the game core files (tab5-emu)", () => {
 });
 
 await test("localOffsets: flasher_args.json, else the layout", () => {
-  const args = JSON.stringify({ flash_files: { "0x2000": "bootloader/bootloader.bin", "0xd20000": "updater/tab5-emu-updater.bin" } });
+  const args = JSON.stringify({ flash_files: { "0x2000": "bootloader/bootloader.bin", "0xe20000": "updater/tab5-emu-updater.bin" } });
   const out = localOffsets([
     { name: "flasher_args.json", data: new TextEncoder().encode(args) },
     { name: "bootloader.bin", data: new Uint8Array(1) },
@@ -93,7 +93,7 @@ await test("localOffsets: flasher_args.json, else the layout", () => {
     { name: "tab5-emu.bin", data: new Uint8Array(1) },
     { name: "other.bin", data: new Uint8Array(1) },
   ], { "tab5-emu.bin": 0x20000 });
-  assert.deepEqual(out.map((f) => [f.name, f.offset]), [["bootloader.bin", 0x2000], ["tab5-emu-updater.bin", 0xd20000], ["tab5-emu.bin", 0x20000], ["other.bin", NaN]]);
+  assert.deepEqual(out.map((f) => [f.name, f.offset]), [["bootloader.bin", 0x2000], ["tab5-emu-updater.bin", 0xe20000], ["tab5-emu.bin", 0x20000], ["other.bin", NaN]]);
   assert.throws(() => localOffsets([{ name: "flasher_args.json", data: "{" }]), /not valid JSON/);
 });
 

@@ -816,7 +816,7 @@ const LAYOUTS = {
   "esp-box-emu": { "bootloader.bin": 0x0, "partition-table.bin": 0x8000, "ota_data_initial.bin": 0x10000,
                    "esp-box-emu.bin": 0x20000, "esp-box-emu-updater.bin": 0xc20000 },
   "tab5-emu": { "bootloader.bin": 0x2000, "partition-table.bin": 0x9000, "ota_data_initial.bin": 0x10000,
-                "tab5-emu.bin": 0x20000, "tab5-emu-updater.bin": 0xd20000 },
+                "tab5-emu.bin": 0x20000, "tab5-emu-updater.bin": 0xe20000 },
 };
 const CHIP_BY_IMAGE_ID = Object.fromEntries(Object.entries(CHIPS).map(([k, c]) => [c.imageChipId, k]));
 // the commit in a firmware version ("v1.0.0-33-gd0f808b", or CI's bare "d0f808b")
