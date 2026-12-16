@@ -287,6 +287,18 @@ class Control:
     def rm(self, path: str) -> None:
         self._call(FILE_DELETE, self.remote(path).encode(), timeout_s=60)
 
+    def read_range(self, path: str, offset: int, n: int) -> bytes:
+        """Up to n bytes of a file from offset (fewer at its end)"""
+        path = self.remote(path)
+        out = bytearray()
+        while len(out) < n:
+            chunk = self._call(FILE_READ, struct.pack("<IH", offset + len(out), min(4000, n - len(out))) + path.encode(),
+                               raw=True)
+            if not chunk:
+                break
+            out += chunk
+        return bytes(out)
+
     def read_file(self, path: str, progress=None) -> bytes:
         path = self.remote(path)
         st = self._call(FILE_STAT, path.encode())

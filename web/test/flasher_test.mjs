@@ -82,6 +82,16 @@ await test("parseManifest: the game core files (tab5-emu)", () => {
   assert.throws(bad({ elf_sha256: sha, files: [{ path: "cores/../x.bin", size: 1 }] }), /plain file name/);
   assert.throws(bad({ elf_sha256: sha, files: [{ path: "cores/a/b.bin", size: 1 }] }), /plain file name/);
   assert.throws(bad({ elf_sha256: sha, files: [{ path: "cores/a.bin" }] }), /no size/);
+  // shared core files (emulator-SDK cores): their header's SHA-256, for copying only what differs
+  const hs = "ab".repeat(32);
+  assert.deepEqual(m.cores.shared, []);
+  const ms = parseManifest({ ...base, cores: { card_dir: "cores/81975828", elf_sha256: sha, files: [{ path: "cores/a.bin", size: 1 }],
+    shared_files: [{ path: "cores/genesis.core", size: 684964, header_sha256: hs }] } });
+  assert.deepEqual(ms.cores.shared, [{ path: "cores/genesis.core", file: "genesis.core", size: 684964, header_sha256: hs }]);
+  const files = [{ path: "cores/a.bin", size: 1 }];
+  assert.throws(bad({ elf_sha256: sha, files, shared_files: [{ path: "cores/n.core", size: 5 }] }), /header_sha256/);
+  assert.throws(bad({ elf_sha256: sha, files, shared_files: [{ path: "cores/../n.core", size: 5, header_sha256: hs }] }), /plain file name/);
+  assert.throws(bad({ elf_sha256: sha, files, shared_files: {} }), /not a list/);
 });
 
 await test("localOffsets: flasher_args.json, else the layout", () => {

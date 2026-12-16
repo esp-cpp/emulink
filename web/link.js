@@ -402,6 +402,11 @@ export class Control {
     return this.readChunks(st.size, (off, n) => this.call(T.FILE_READ, cat(u32le(off), u16le(n), p), { raw: true }), progress);
   }
 
+  /** Up to n bytes of a file from offset (fewer at its end); one FILE_READ for up to 4000. */
+  readRange(path, offset, n) {
+    return this.exclusive(() => this.call(T.FILE_READ, cat(u32le(offset), u16le(n), enc.encode(this.remote(path))), { raw: true }));
+  }
+
   writeFile(path, data, progress) { return this.exclusive(() => this.writeFileNow(path, data, progress)); }
   async writeFileNow(path, data, progress) {
     const p = enc.encode(this.remote(path));

@@ -114,20 +114,31 @@ export function parseManifest(input) {
 /**
  * A manifest's game core files (tab5-emu: code it loads from the SD card, in
  * files only its own build can use), or null if it has none:
- * { elf_sha256, files: [{ path: "cores/<name>", file: "<name>", size }] }.
+ * { elf_sha256, files: [{ path: "cores/<name>", file: "<name>", size }],
+ *   shared: [{ path, file, size, header_sha256 }] } -- shared: core files any
+ * build can use (emulator-SDK cores), for the card's shared folder, copied
+ * where the card's differs (the SHA-256 of their 512-byte header, which holds
+ * the CRCs of the rest).
  */
 function parseCores(c) {
   if (c == null) return null;
   if (typeof c !== "object" || Array.isArray(c)) throw new Error("manifest.json's cores is not an object");
   if (typeof c.elf_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(c.elf_sha256)) throw new Error("manifest.json's cores names no ELF SHA-256");
   if (!Array.isArray(c.files) || !c.files.length) throw new Error("manifest.json's cores lists no files");
-  const files = c.files.map((f, i) => {
+  const file = (f, i, what) => {
     const m = f && typeof f.path === "string" && /^cores\/([A-Za-z0-9_][A-Za-z0-9._-]*)$/.exec(f.path);
-    if (!m || m[1].includes("..")) throw new Error("manifest.json's core file #" + (i + 1) + " is not cores/<a plain file name>");
-    if (!Number.isInteger(f.size) || f.size <= 0) throw new Error("manifest.json's core file " + f.path + " has no size");
+    if (!m || m[1].includes("..")) throw new Error("manifest.json's " + what + " #" + (i + 1) + " is not cores/<a plain file name>");
+    if (!Number.isInteger(f.size) || f.size <= 0) throw new Error("manifest.json's " + what + " " + f.path + " has no size");
     return { path: f.path, file: m[1], size: f.size };
+  };
+  const files = c.files.map((f, i) => file(f, i, "core file"));
+  if (c.shared_files != null && !Array.isArray(c.shared_files)) throw new Error("manifest.json's cores.shared_files is not a list");
+  const shared = (c.shared_files || []).map((f, i) => {
+    if (typeof f?.header_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(f.header_sha256))
+      throw new Error("manifest.json's shared core file #" + (i + 1) + " has no header_sha256");
+    return Object.assign(file(f, i, "shared core file"), { header_sha256: f.header_sha256 });
   });
-  return { elf_sha256: c.elf_sha256, files };
+  return { elf_sha256: c.elf_sha256, files, shared };
 }
 
 /**

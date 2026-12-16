@@ -115,8 +115,8 @@ public:
   static constexpr uint8_t kModule = 0x20;
   static constexpr const char *kProtocol = "emu.control";
   // 2: in-memory screenshots, 3: console filter, launcher screenshots, 4: settings, boxart / console keys in the list,
-  // 5: touch, 6: launch_error and cores in STATUS
-  static constexpr uint16_t kProtocolVersion = 6;
+  // 5: touch, 6: launch_error and cores in STATUS, 7: cores' shared folder (shared_dir, shared)
+  static constexpr uint16_t kProtocolVersion = 7;
   /// TOUCH: the fingers byte's flag for coordinates in the game's frame
   static constexpr uint8_t kTouchInFrame = 0x80;
 
@@ -204,13 +204,21 @@ public:
   /// {name: size}} (else null), for the hosts to check the card and copy the
   /// build's files there.
   void set_core_files(const std::string &dir, const std::vector<std::pair<std::string, uint32_t>> &files) {
-    std::string j = fmt::format("{{\"dir\":{},\"files\":{{", quote(dir));
-    for (size_t i = 0; i < files.size(); i++) {
-      j += fmt::format("{}{}:{}", i ? "," : "", quote(files[i].first), files[i].second);
-    }
-    j += "}}";
     std::lock_guard<std::mutex> lk(state_mutex_);
-    cores_json_ = files.empty() ? std::string("null") : j;
+    core_dir_ = dir;
+    core_files_ = files;
+    cores_json_ = make_cores_json();
+  }
+
+  /// Core files any build can use (emulator-SDK cores) go in a folder of
+  /// their own, kept across updates: STATUS's cores adds shared_dir and
+  /// shared: {name: size} (the files this build ships, at their sizes; a
+  /// host copies a build's file there when the card's differs from it)
+  void set_shared_core_files(const std::string &dir, const std::vector<std::pair<std::string, uint32_t>> &files) {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    shared_dir_ = dir;
+    shared_files_ = files;
+    cores_json_ = make_cores_json();
   }
 
   /// The main loop tells us a game did not start (no cart): STATUS reports
@@ -997,7 +1005,29 @@ protected:
   std::string game_folder_; ///< the folder it reads as it runs, if any
   std::string launch_error_; ///< why the last launch did not start (set_launch_error)
   uint32_t launch_failures_{0};
-  std::string cores_json_{"null"}; ///< STATUS's cores (set_core_files())
+  std::string cores_json_{"null"}; ///< STATUS's cores (set_core_files(), set_shared_core_files())
+  std::string core_dir_, shared_dir_;
+  std::vector<std::pair<std::string, uint32_t>> core_files_, shared_files_;
+
+  // STATUS's cores: {dir, files: {name: size}[, shared_dir, shared: {name:
+  // size}]}, or null without any (call with state_mutex_ held)
+  std::string make_cores_json() const {
+    if (core_files_.empty() && shared_files_.empty()) {
+      return "null";
+    }
+    const auto files = [](const std::vector<std::pair<std::string, uint32_t>> &list) {
+      std::string j = "{";
+      for (size_t i = 0; i < list.size(); i++) {
+        j += fmt::format("{}{}:{}", i ? "," : "", quote(list[i].first), list[i].second);
+      }
+      return j + "}";
+    };
+    std::string j = fmt::format("{{\"dir\":{},\"files\":{}", quote(core_dir_), files(core_files_));
+    if (!shared_files_.empty()) {
+      j += fmt::format(",\"shared_dir\":{},\"shared\":{}", quote(shared_dir_), files(shared_files_));
+    }
+    return j + "}";
+  }
   // the screenshot being read: the held game's frame buffer
   std::mutex shot_mutex_;
   std::condition_variable shot_cv_;

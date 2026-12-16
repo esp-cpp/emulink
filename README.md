@@ -45,7 +45,8 @@ python -m emulink tap 640 360           # touch (screen pixels)
 python -m emulink drag --frame 100 90 200 90 --ms 400   # in screenshot pixels
 python -m emulink screenshot -o shot.png
 python -m emulink ota build/app.bin     # the firmware, through the updater
-python -m emulink cores build           # tab5-emu: the build's game core files, to the SD card
+python -m emulink cores build           # the build's game core files, to the SD card
+python -m emulink cores genesis.core    # one emulator-SDK core file, to the shared folder
 ```
 
 tab5-emu keeps its game cores' code on the SD card, in files that only the
@@ -59,6 +60,18 @@ they go and which files the firmware needs (`cores: {dir, files: {name:
 size}}`, null for a firmware without them), and why the last game did not
 start (`launch_error`, with `launch_failures` counting them), which `emulink
 launch` fails with.
+
+Emulator-SDK core files ([emu-sdk](https://github.com/esp-cpp/emu-sdk):
+`<core>.core`, which any firmware with the SDK runs) are shared: on the card
+they're in `/sdcard/cores/` itself, beside the builds' folders, and stay
+across updates. A build lists them in `cores.json`'s `shared_files`, with
+each file's size and the SHA-256 of its 512-byte header (which holds the
+CRCs of the rest). `emulink ota`, `emulink cores` and the web console copy a
+build's shared file only where the card's differs. They read the card's
+header to check, so an update whose cores didn't change copies none of them.
+`emulink cores <core>.core` puts one core file there, with or without a
+firmware update. STATUS's `cores` adds `shared_dir` and `shared` (the
+shared files the firmware ships, `{name: size}`).
 
 `--serial tab5-emu` / `--serial esp-box-emu` picks one when both are plugged in.
 

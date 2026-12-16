@@ -1120,9 +1120,14 @@ const flash = (() => {
 // when they are the running firmware's), or a build's cores/ folder (its
 // cores.json lists them). Then the other builds' folders go (no other
 // firmware runs on the device).
+// Core files any build can use (emulator-SDK cores: STATUS's cores.shared,
+// {name: size}, in cores.shared_dir) stay across updates: a build's are
+// copied there only where the card's differs (its size, or the SHA-256 of
+// its 512-byte header, which holds the CRCs of the rest).
 const cores = (() => {
   let checkedFor = "";     // the firmware (elf_sha256) the card was checked for
   let present = null;      // Map(file name -> size) in its folder; null: not checked
+  let sharedPresent = null; // Map(file name -> size) in the shared folder
   let published = null;    // the published build's {elf_sha256, files: [{file, size, url}]}, if the running one
   let publishedText = "—";
   let picked = null;       // a chosen cores folder: {elf_sha256, files: [{file, size, blob}]}
@@ -1134,7 +1139,16 @@ const cores = (() => {
   const fits = (src, st) => !!(src && st?.elf_sha256 && src.elf_sha256.startsWith(st.elf_sha256));
   // a parsed manifest's (parseManifest, with its url) core files to copy
   const source = (m) => m?.cores ? { elf_sha256: m.cores.elf_sha256, version: m.version,
-    files: m.cores.files.map((f) => ({ file: f.file, size: f.size, url: new URL(f.path, m.url).href })) } : null;
+    files: m.cores.files.map((f) => ({ file: f.file, size: f.size, url: new URL(f.path, m.url).href })),
+    shared: (m.cores.shared || []).map((f) => ({ file: f.file, size: f.size, header_sha256: f.header_sha256,
+                                                 url: new URL(f.path, m.url).href })) } : null;
+  const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  // whether the card's shared file is the source's (its size and header)
+  async function sameShared(st, f) {
+    if (sharedPresent?.get(f.file) !== f.size) return false;
+    const head = await state.ctl.readRange(st.cores.shared_dir + "/" + f.file, 0, 512);
+    return hex(await crypto.subtle.digest("SHA-256", head)) === f.header_sha256;
+  }
 
   function note(cls, text) {
     const n = $("coresNote");
@@ -1148,10 +1162,13 @@ const cores = (() => {
 
   // the files the running firmware needs ([{file, size}], from STATUS)
   const wanted = (st) => Object.entries(st?.cores?.files || {}).map(([file, size]) => ({ file, size }));
-  // those not on the card at their size; null while the card is not checked
+  // its shared ones: on the card in any version (another build's is fine)
+  const wantedShared = (st) => Object.keys(st?.cores?.shared || {});
+  // those not on the card (its own at their size); null while not checked
   function missing(st) {
-    if (!present) return null;
-    return wanted(st).filter((f) => present.get(f.file) !== f.size);
+    if (!present || !sharedPresent) return null;
+    return wanted(st).filter((f) => present.get(f.file) !== f.size)
+      .concat(wantedShared(st).filter((file) => !sharedPresent.has(file)).map((file) => ({ file, size: st.cores.shared[file] })));
   }
   // the files of a source the card lacks (only the ones the firmware needs)
   const toCopy = (src, st) => src.files.filter((f) => (missing(st) || wanted(st)).some((w) => w.file === f.file));
@@ -1159,13 +1176,15 @@ const cores = (() => {
   async function check() {
     const st = state.status;
     if (checking || copying || !st?.cores || !state.ctl) return;
-    checking = true; checkError = ""; present = null; render();
+    checking = true; checkError = ""; present = null; sharedPresent = null; render();
     try {
       checkedFor = st.elf_sha256;
       if (st.usb_drive) throw new Error("the SD card is on the PC (USB drive)");
       // (no folder yet: nothing there; any other failure: not checked)
       const entries = (await state.ctl.stat(st.cores.dir)) ? await state.ctl.ls(st.cores.dir) : [];
       present = new Map(entries.filter((e) => !e.dir).map((e) => [e.name, e.size]));
+      const shared = st.cores.shared_dir && (await state.ctl.stat(st.cores.shared_dir)) ? await state.ctl.ls(st.cores.shared_dir) : [];
+      sharedPresent = new Map(shared.filter((e) => !e.dir).map((e) => [e.name, e.size]));
     } catch (e) {
       checkError = errText(e);
       checkedFor = ""; // (check again, from the next status a few seconds on)
@@ -1195,12 +1214,18 @@ const cores = (() => {
     if (!fits(src, st)) { note("err", "These core files are another build's, not this firmware's."); return; }
     if (!present) { note("err", "The SD card could not be checked" + (checkError ? ": " + checkError : "") + "."); return; }
     const dir = st.cores.dir;
-    const todo = toCopy(src, st);
-    const total = todo.reduce((a, f) => a + f.size, 0);
     copying = true; note("", ""); render();
     const t0 = Date.now();
     try {
-      if (todo.length) await state.ctl.mkdir(dir);
+      // the build's shared files the card does not have as they are
+      const sharedTodo = [];
+      if (st.cores.shared_dir) {
+        for (const f of src.shared || []) if (!(await sameShared(st, f))) sharedTodo.push(Object.assign({ dir: st.cores.shared_dir }, f));
+      }
+      const todo = toCopy(src, st).map((f) => Object.assign({ dir }, f)).concat(sharedTodo);
+      const total = todo.reduce((a, f) => a + f.size, 0);
+      if (todo.some((f) => f.dir === dir)) await state.ctl.mkdir(dir);
+      if (sharedTodo.length) await state.ctl.mkdir(st.cores.shared_dir);
       let done = 0;
       for (const [i, f] of todo.entries()) {
         const what = `${f.file} (${i + 1} of ${todo.length})`;
@@ -1213,7 +1238,7 @@ const cores = (() => {
           data = new Uint8Array(await res.arrayBuffer());
         }
         if (data.length !== f.size) throw new Error(`${f.file} is ${data.length} bytes, not the ${f.size} listed`);
-        await state.ctl.writeFile(dir + "/" + f.file, data, (n) => {
+        await state.ctl.writeFile(f.dir + "/" + f.file, data, (n) => {
           const sec = (Date.now() - t0) / 1000;
           progress(done + n, total, `Copying ${what} · ${Math.round((100 * (done + n)) / total)}%` + (sec > 1 ? ` · ${((done + n) / 1024 / sec).toFixed(0)} KiB/s` : ""));
         });
@@ -1231,7 +1256,7 @@ const cores = (() => {
       progress(null);
       note("err", "Copying the core files failed: " + errText(e) + ". Try again: the files already copied are kept.");
     } finally {
-      copying = false; present = null;
+      copying = false; present = null; sharedPresent = null;
       await check();
     }
   }
@@ -1248,15 +1273,19 @@ const cores = (() => {
       if (bad.length) throw new Error("its cores.json names a file that is not a plain file name");
       const lacking = m.files.filter((f) => !byName.has(f.file)).map((f) => f.file);
       if (lacking.length) throw new Error("the folder lacks " + lacking.join(", "));
-      picked = { elf_sha256: m.elf_sha256, files: m.files.map((f) => ({ file: f.file, size: byName.get(f.file).size, blob: byName.get(f.file) })) };
+      const sharedList = Array.isArray(m.shared_files) ? m.shared_files : [];
+      const badShared = sharedList.filter((f) => typeof f?.file !== "string" || !/^[A-Za-z0-9_][A-Za-z0-9._-]*$/.test(f.file) ||
+        f.file.includes("..") || typeof f.header_sha256 !== "string" || !byName.has(f.file));
+      if (badShared.length) throw new Error("its cores.json lists a shared core file it lacks or names badly");
+      picked = { elf_sha256: m.elf_sha256, files: m.files.map((f) => ({ file: f.file, size: byName.get(f.file).size, blob: byName.get(f.file) })),
+                 shared: sharedList.map((f) => ({ file: f.file, size: byName.get(f.file).size, header_sha256: f.header_sha256, blob: byName.get(f.file) })) };
     } catch (e) { note("err", "Cannot use that folder: " + errText(e) + "."); return; }
     if (!fits(picked, state.status)) {
       note("err", `That folder is another build's core files (ELF ${picked.elf_sha256.slice(0, 8)}); this firmware is ${state.status?.elf_sha256?.slice(0, 8) || "?"}.`);
       picked = null;
       return;
     }
-    if (present && !toCopy(picked, state.status).length) { note("ok", "These core files are on the card already."); return; }
-    copy(picked);
+    copy(picked); // (copies only what the card lacks or has otherwise)
   }
 
   function render() {
@@ -1266,8 +1295,8 @@ const cores = (() => {
     const lack = on ? missing(st) : [];
     $("coresAlert").hidden = !on || checking || copying || !present || (lack && !lack.length);
     if (!on) return;
-    $("coresDir").textContent = st.cores.dir;
-    const n = wanted(st).length;
+    $("coresDir").textContent = st.cores.dir + (st.cores.shared_dir ? ` (and ${st.cores.shared_dir} for the shared ones)` : "");
+    const n = wanted(st).length + wantedShared(st).length;
     $("coresState").textContent = checking ? "checking…" : copying ? "copying…"
       : !present ? (checkError ? "could not be checked: " + checkError : "not checked yet")
       : !lack.length ? `all ${n} files` : `${lack.length} of ${n} files missing or incomplete: ${lack.map((f) => f.file).join(", ")}`;
@@ -1284,7 +1313,10 @@ const cores = (() => {
       $("coresCopyBtn").onclick = async () => {
         const todo = toCopy(published, state.status);
         const bytes = todo.reduce((a, f) => a + f.size, 0);
-        if (await confirmModal("Copy the core files?", `Copies ${todo.length} file${todo.length === 1 ? "" : "s"} (${fmtBytes(bytes)}) of the published ${published.version} to ${state.status.cores.dir}, then deletes the other builds' core folders on the card.`, "Copy")) copy(published);
+        const shared = (published.shared || []).length;
+        if (await confirmModal("Copy the core files?", `Copies ${todo.length} file${todo.length === 1 ? "" : "s"} (${fmtBytes(bytes)}) of the published ${published.version} to ${state.status.cores.dir}` +
+            (shared ? `, and its ${shared} shared core file${shared === 1 ? "" : "s"} to ${state.status.cores.shared_dir} where the card's differ` : "") +
+            ", then deletes the other builds' core folders on the card.", "Copy")) copy(published);
       };
       $("coresCheckBtn").onclick = () => check();
       $("coresPick").onchange = (e) => { pick(e.target.files); e.target.value = ""; };
@@ -1295,7 +1327,7 @@ const cores = (() => {
       if ((st.elf_sha256 !== checkedFor && Date.now() >= retryAt) || (prev?.usb_drive && !st.usb_drive)) check();
       else render();
     },
-    reset() { checkedFor = ""; present = null; published = null; picked = null; checkError = ""; retryAt = 0; render(); },
+    reset() { checkedFor = ""; present = null; sharedPresent = null; published = null; picked = null; checkError = ""; retryAt = 0; render(); },
     /** A published build was just flashed: copy its core files when it runs. */
     copyAfterFlash(manifest) { auto = source(manifest); },
   };

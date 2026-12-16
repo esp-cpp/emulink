@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import struct
@@ -445,11 +446,44 @@ def _core_files(binary: str, image: bytes) -> Optional[dict]:
     return m
 
 
+# A shared core file (an emulator-SDK core: any firmware with the SDK runs
+# it) starts with a 512-byte header that holds the CRCs of everything after
+# it, so its size and that header say whether the card's copy is the same
+# file (cores.json's header_sha256)
+SHARED_HEADER_SIZE = 512
+
+
+def _same_shared_file(c: Control, path: str, size: int, header_sha256: str) -> bool:
+    st = c.stat(path)
+    return bool(st) and st["size"] == size and \
+        hashlib.sha256(c.read_range(path, 0, SHARED_HEADER_SIZE)).hexdigest() == header_sha256
+
+
+def _push_shared_files(c: Control, folder: str, shared_dir: str, files: list, force: bool = False) -> int:
+    """Copy shared core files to their folder on the card (cores/, kept across
+    firmware updates), each unless the card has the same file; the bytes
+    copied"""
+    if not files:
+        return 0
+    c.mkdir(shared_dir)
+    pushed = 0
+    for f in files:
+        local = os.path.join(folder, f["file"])
+        path = f"{shared_dir}/{f['file']}"
+        if not force and _same_shared_file(c, path, f["size"], f["header_sha256"]):
+            continue
+        c.write_file(path, open(local, "rb").read(), _progress(f["file"]))
+        pushed += f["size"]
+    return pushed
+
+
 def _push_core_files(c: Control, cores: dict, force: bool = False) -> None:
     """Copy the core files into their folder on the card (cores/<ELF SHA-256
     prefix>: the running firmware keeps its own), skipping files already
     there at their size (the firmware checks each one's CRC when it loads
-    it; `force` copies those too, for a damaged one)."""
+    it; `force` copies those too, for a damaged one); and the shared ones
+    (cores.json's shared_files) into the shared folder, where the card's
+    copy differs."""
     card_dir = cores["card_dir"]
     c.mkdir(card_dir)
     there = {} if force else {e["name"]: e["size"] for e in c.ls(card_dir) if not e["dir"]}
@@ -461,13 +495,19 @@ def _push_core_files(c: Control, cores: dict, force: bool = False) -> None:
             continue
         c.write_file(f"{card_dir}/{f['file']}", open(local, "rb").read(), _progress(f["file"]))
         pushed += size
+    shared = _push_shared_files(c, cores["dir"], cores.get("shared_dir", "cores"), cores.get("shared_files", []),
+                                force)
     took = time.monotonic() - start
     print(f"core files: {pushed // 1024} KB copied to {card_dir} in {took:.0f} s"
           if pushed else f"core files: already in {card_dir}")
+    if cores.get("shared_files"):
+        print(f"shared core files: {shared // 1024} KB copied to {cores.get('shared_dir', 'cores')}"
+              if shared else f"shared core files: already in {cores.get('shared_dir', 'cores')}")
 
 
 def _prune_core_files(c: Control, cores: dict) -> None:
-    """Delete the other builds' core folders (only the running firmware's can load)."""
+    """Delete the other builds' core folders (only the running firmware's can
+    load); the shared core files beside them stay."""
     keep = cores["card_dir"].rsplit("/", 1)[-1]
     parent = cores["card_dir"].rsplit("/", 1)[0]
     for e in c.ls(parent):
@@ -481,6 +521,8 @@ def cmd_cores(args) -> int:
     (after idf.py flash, or an update made without them), then delete the
     other builds' core folders."""
     folder = args.build
+    if folder.endswith(".core") and os.path.isfile(folder):
+        return _install_shared_core(args, folder)
     if not os.path.exists(os.path.join(folder, "cores.json")):
         folder = os.path.join(folder, "cores")
     if not os.path.exists(os.path.join(folder, "cores.json")):
@@ -497,6 +539,27 @@ def cmd_cores(args) -> int:
             raise ValueError(f"the device wants its core files in {st['cores']['dir']}, not {cores['card_dir']}")
         _push_core_files(c, cores, force=args.force)
         _prune_core_files(c, cores)
+    return 0
+
+
+def _install_shared_core(args, path: str) -> int:
+    """One emulator-SDK core file (<core>.core) into the shared folder: any
+    firmware with the SDK it was built for runs it (the firmware says so when
+    it does not)"""
+    data = open(path, "rb").read()
+    if data[:8] != b"EMUCORE\0" or len(data) < SHARED_HEADER_SIZE:
+        raise ValueError(f"{path} is not an emulator-SDK core file")
+    name = data[32:48].split(b"\0")[0].decode()
+    if os.path.basename(path) != name + ".core":
+        raise ValueError(f"{path} is the {name} core: name it {name}.core (the firmware loads it by that name)")
+    with _open(args) as link:
+        c = Control(link)
+        st = c.status()
+        shared_dir = ((st.get("cores") or {}).get("shared_dir") or "/sdcard/cores").removeprefix("/sdcard/")
+        f = {"file": name + ".core", "size": len(data),
+             "header_sha256": hashlib.sha256(data[:SHARED_HEADER_SIZE]).hexdigest()}
+        n = _push_shared_files(c, os.path.dirname(os.path.abspath(path)), shared_dir, [f], force=args.force)
+        print(f"{name}.core: {'copied to ' + shared_dir if n else 'already in ' + shared_dir}")
     return 0
 
 
@@ -685,8 +748,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("-o", "--output", help="save the raw core dump")
     s.add_argument("--erase", action="store_true")
     s.set_defaults(fn=cmd_coredump)
-    s = sub.add_parser("cores", help="copy a build's game core files (build/cores) to the card, for the firmware running")
-    s.add_argument("build", help="the build folder (or its cores/ folder)")
+    s = sub.add_parser("cores", help="copy a build's game core files (build/cores) to the card, for the firmware "
+                                     "running; or one emulator-SDK core file (<core>.core) to the shared folder")
+    s.add_argument("build", help="the build folder (or its cores/ folder), or a <core>.core file")
     s.add_argument("--force", action="store_true", help="copy every file, also those already there at their size")
     s.set_defaults(fn=cmd_cores)
     s = sub.add_parser("ota", help="flash a new app (build/<app>.bin) over USB")
