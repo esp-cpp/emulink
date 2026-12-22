@@ -1,6 +1,9 @@
 #pragma once
 
+#include <cstdint>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include "coredump.hpp"
@@ -22,6 +25,26 @@
 #include "ota.hpp"
 #include "ota_service.hpp"
 #endif
+
+/// A firmware update's progress, for the app's screen (DevLink::set_update_listener()).
+struct UpdateStatus {
+  enum class Stage : uint8_t {
+    NONE,       ///< no update: the screen for one can go
+    PREPARING,  ///< the other app slot is erased for `total` bytes (seconds, under the LVGL lock: the screen holds still)
+    WRITING,    ///< `written` of `total` bytes are in
+    VERIFYING,  ///< the new image is checked
+    RESTARTING, ///< it checked out: the device restarts into it
+    FAILED,     ///< the update failed or was cancelled (`message`); the firmware running stays
+    TO_UPDATER, ///< ENTER_UPDATER: the device restarts into its updater app (ota_1), which takes the image
+  };
+  Stage stage{Stage::NONE};
+  uint32_t written{0};
+  uint32_t total{0};
+  std::string message{};
+
+  /// written / total in percent (0 without a total)
+  int percent() const { return total ? static_cast<int>(uint64_t(written) * 100 / total) : 0; }
+};
 
 /// A module whose requests touch the flash (erase / write / read), run under
 /// the launcher's LVGL lock. While the flash is busy the cache is off and only
@@ -59,18 +82,51 @@ protected:
   Module &module_;
 };
 
+#if DEVLINK_HAS_OTA
+/// The espp OTA service as the emulator serves it (module 0): its requests
+/// that write the flash run under the LVGL lock (FlashGuarded) and are
+/// refused while the app says no (DevLink::set_update_guard(): a game
+/// running), and its progress goes to the app's screen
+/// (DevLink::set_update_listener()). It writes the app slot this firmware
+/// is not running from and restarts into it.
+class DevLinkOta {
+public:
+  DevLinkOta();
+  uint8_t module_id() const { return service_.module_id(); }
+  espp::DispatcherModuleInfo module_info() const { return service_.module_info(); }
+  void handle(const espp::stream_frame::Frame &frame);
+  /// The link dropped received bytes: an image being received is lost.
+  void on_rx_overflow();
+
+protected:
+  void on_reply(std::span<const uint8_t> frame);
+
+  espp::Ota ota_{espp::Ota::Config{}};
+  espp::OtaService service_;
+  FlashGuarded<espp::OtaService> guarded_{service_};
+  std::mutex reply_mutex_;
+  bool last_ok_{false};      ///< the last reply was OK (else ERROR, with last_error_)
+  uint32_t last_code_{0};    ///< (errno-like: std::errc)
+  std::string last_error_;
+  bool finished_{false};     ///< a FINISH went through: the restart is on its way
+  int64_t last_data_us_{0};  ///< when the last DATA came (an ABORT soon after cancels a transfer)
+};
+#endif
+
 /// The framed services on the composite USB device's vendor interface, one
 /// espp::DispatcherWorker routing them (shared by esp-box-emu and tab5-emu):
 ///
 /// | module | service                                   | host tool                |
 /// |--------|-------------------------------------------|--------------------------|
-/// | 0      | OTA (DEVLINK_HAS_OTA: a two-slot layout)   | espp_ota, emulink ota    |
+/// | 0      | OTA (DEVLINK_HAS_OTA, two app slots)      | emulink ota, espp_ota    |
 /// | 4      | core dump of the last crash               | espp_coredump, emulink   |
 /// | 7      | system info, reboot, ROM download mode    | emulink reboot           |
 /// | 8      | heap / task monitor                       | the espp Device Hub      |
 /// | 0x20   | test control (registered by the app)      | emulink                  |
 ///
-/// The device answers discovery, so the hosted espp web consoles find them.
+/// The device answers discovery, so the hosted espp web consoles find them;
+/// the hosts update the firmware through module 0 when discovery lists it,
+/// else through the updater app (the test control's ENTER_UPDATER).
 class DevLink {
 public:
   struct Config {
@@ -97,6 +153,32 @@ public:
   /// kept in RTC memory (no core dump needed); "" otherwise.
   static std::string last_panic();
 
+  /// Whether this firmware takes updates itself: DEVLINK_HAS_OTA, and the app
+  /// slot it is not running from can hold it (at least the running slot's
+  /// size). A device still on a partition table whose ota_1 is the small
+  /// updater app does not, so its updater is never overwritten; there the
+  /// test control's ENTER_UPDATER restarts into it instead.
+  static bool updates_in_place();
+
+  /// What the app's screen shows of an update: called with each change, on
+  /// the link's task (or the USB task's, for a link overflow). Keep it short
+  /// and leave LVGL alone: store it for the GUI's task (the caller may hold
+  /// the LVGL lock, or be the USB task, which must not wait for it).
+  using UpdateListener = std::function<void(const UpdateStatus &status)>;
+  static void set_update_listener(UpdateListener listener);
+  /// Report an update's progress to the listener (the OTA service's, and the
+  /// test control's ENTER_UPDATER).
+  static void report_update(const UpdateStatus &status);
+
+  /// Asked before each OTA request that writes the flash: "" lets it through,
+  /// else why not (e.g. "a game is running"), which the host is told. A
+  /// flash write stalls everything that runs from flash or PSRAM, the
+  /// running game too.
+  using UpdateGuard = std::function<std::string()>;
+  static void set_update_guard(UpdateGuard guard);
+  /// The guard's answer ("" without one).
+  static std::string update_refused();
+
 protected:
   /// A pause in the bytes from the host longer than this drops a half-received
   /// frame (a host killed in the middle of one): see the constructor. (A
@@ -112,8 +194,6 @@ protected:
   std::unique_ptr<espp::SystemService> system_service_;
   std::unique_ptr<espp::MonitorService> monitor_service_;
 #if DEVLINK_HAS_OTA
-  std::unique_ptr<espp::Ota> ota_;
-  std::unique_ptr<espp::OtaService> ota_service_;
-  std::unique_ptr<FlashGuarded<espp::OtaService>> ota_guarded_;
+  std::unique_ptr<DevLinkOta> ota_; ///< (when updates_in_place())
 #endif
 };

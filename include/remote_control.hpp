@@ -5,7 +5,8 @@
 // launch games, quit, hold buttons, save / load states, take screenshots, move
 // files to and from the SD card (with the device running), hand the card to
 // the PC as a USB drive and reboot into the updater. tools/emulink is the
-// host side.
+// host side. It also tells DevLink's OTA service when the flash must not be
+// written (a game running: DevLink::set_update_guard()).
 //
 // Every request is answered with a reply frame of the same type whose
 // payload is one status byte (0 = ok, 1 = error) and then the body: JSON text
@@ -15,7 +16,8 @@
 // loop (MainQueue) and answered once it ran them.
 //
 // Header only, for the app's main: it builds against the app's own
-// cart.hpp (Cart), gui.hpp (Gui) and settings.hpp, and the board's BoxEmu.
+// cart.hpp (Cart), gui.hpp (Gui: the launcher, with its update screen,
+// update_shown()) and settings.hpp, and the board's BoxEmu.
 
 #include <algorithm>
 #include <cctype>
@@ -137,7 +139,11 @@ public:
     SCREENSHOT = 0x08,
     USB_DRIVE = 0x09,  ///< (u8 1 = the PC gets the SD card, 0 = the device takes it back)
     RELOAD_ROMS = 0x0A, ///< () re-read metadata.csv
-    ENTER_UPDATER = 0x0B, ///< () reboot into the updater app (ota_1) for an update
+    /// () reboot into the updater app (ota_1) for an update. Refused where
+    /// the firmware updates itself (DevLink::updates_in_place(): the OTA
+    /// service, module 0, which the hosts use instead). The launcher says so
+    /// on the screen first (a running game is quit for it).
+    ENTER_UPDATER = 0x0B,
     SCREENSHOT_READ = 0x0C, ///< (u32 offset, u16 length) -> raw bytes of the held SCREENSHOT (short at the end)
     /// (console key: text, e.g. "snes"; "all" for every console) -> {filter,
     /// consoles: [keys]}: the launcher's list shows only that console's games.
@@ -173,8 +179,21 @@ public:
       , main_(main_queue) {
     // the launcher's drive switch can hand the card over between two FILE_WRITEs
     BoxEmu::get().set_before_sd_handover([this] { close_file(); });
+    // no firmware update writes the flash while a game runs
+    DevLink::set_update_guard([this] { return update_refusal(); });
   }
-  ~RemoteControl() { BoxEmu::get().set_before_sd_handover(nullptr); }
+  ~RemoteControl() {
+    DevLink::set_update_guard(nullptr);
+    BoxEmu::get().set_before_sd_handover(nullptr);
+  }
+
+  /// Why the flash cannot take a firmware update now, "" if it can: a game
+  /// is running (or starting). A flash write stalls whatever runs from flash
+  /// or PSRAM meanwhile, the game too.
+  std::string update_refusal() {
+    if (current_cart() || gui_.ready_to_play()) return "a game is running (quit it first)";
+    return "";
+  }
 
   uint8_t module_id() const { return kModule; }
   espp::DispatcherModuleInfo module_info() const {
@@ -530,10 +549,11 @@ public:
       json(fmt::format("{{\"total\":{}}}", gui_.rom_infos().size()));
       break;
     case Type::ENTER_UPDATER: {
-#if DEVLINK_HAS_OTA
-      fail("this device updates in place (the OTA service, module 0)");
-      break;
-#else
+      // (its ota_1 is the other emulator slot, not an updater)
+      if (DevLink::updates_in_place()) {
+        fail("this device updates in place (the OTA service, module 0)");
+        break;
+      }
       if (!boot_updater_next()) {
         fail("no updater app (ota_1), or otadata could not be written");
         break;
@@ -541,10 +561,8 @@ public:
       close_file();
       // answer first, then restart
       reply(frame, true, body);
-      std::this_thread::sleep_for(std::chrono::milliseconds(300));
-      esp_restart();
+      restart_into_updater();
       return;
-#endif
     }
     case Type::CONSOLE_FILTER: {
       std::string key(text);
@@ -933,6 +951,27 @@ protected:
 #else
     return false;
 #endif
+  }
+
+  /// ENTER_UPDATER, answered: the screen says so before the restart (the
+  /// launcher's update screen; a running game is quit for it, as QUIT would,
+  /// unless the pause menu holds the main loop). The updater takes it from
+  /// there.
+  void restart_into_updater() {
+    DevLink::report_update({.stage = UpdateStatus::Stage::TO_UPDATER});
+    if (current_cart()) {
+      main_.run([&] {
+        if (auto *cart = current_cart()) cart->request_quit();
+      }, std::chrono::seconds(2));
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!gui_.update_shown() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    // LVGL lets go of its lock with no transfer to the display in flight:
+    // the screen is whole when the panel is left alone
+    std::lock_guard<std::recursive_mutex> lk(BoxEmu::lvgl_mutex());
+    esp_restart();
   }
 
   static std::string elf_sha256() {

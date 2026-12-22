@@ -27,17 +27,28 @@ function partitionTable(entries) {
   });
   return d;
 }
-// the Tab5's partitions.csv
+// the Tab5's partitions.csv: two emulator slots (no updater app)
 const TAB5_PT = partitionTable([
   ["nvs", 1, 2, 0xa000, 0x6000], ["otadata", 1, 0, 0x10000, 0x2000], ["phy_init", 1, 1, 0x12000, 0x1000],
-  ["ota_0", 0, 0x10, 0x20000, 14 << 20], ["ota_1", 0, 0x11, 0xe20000, 1 << 20], ["coredump", 1, 3, 0xf20000, 0x10000],
+  ["ota_0", 0, 0x10, 0x20000, 0x7e0000], ["ota_1", 0, 0x11, 0x800000, 0x7e0000], ["coredump", 1, 3, 0xfe0000, 0x10000],
 ]);
 const tab5Files = () => [
   { offset: 0x2000, name: "bootloader.bin", data: image(26432) },
   { offset: 0x9000, name: "partition-table.bin", data: TAB5_PT },
   { offset: 0x10000, name: "ota_data_initial.bin", data: new Uint8Array(0x2000).fill(0xff) },
-  { offset: 0x20000, name: "tab5-emu.bin", data: image(9946752) },
-  { offset: 0xe20000, name: "tab5-emu-updater.bin", data: image(499472, { minRev: 0 }) },
+  { offset: 0x20000, name: "tab5-emu.bin", data: image(2506720) },
+];
+// the box's: the emulator, and its updater app in ota_1
+const BOX_PT = partitionTable([
+  ["nvs", 1, 2, 0x9000, 0x6000], ["phy_init", 1, 1, 0xf000, 0x1000], ["otadata", 1, 0, 0x10000, 0x2000],
+  ["ota_0", 0, 0x10, 0x20000, 12 << 20], ["ota_1", 0, 0x11, 0xc20000, 2 << 20], ["coredump", 1, 3, 0xe20000, 0x10000],
+]);
+const boxFiles = () => [
+  { offset: 0x0, name: "bootloader.bin", data: image(21000, { chipId: 9, minRev: 0 }) },
+  { offset: 0x8000, name: "partition-table.bin", data: BOX_PT },
+  { offset: 0x10000, name: "ota_data_initial.bin", data: new Uint8Array(0x2000).fill(0xff) },
+  { offset: 0x20000, name: "esp-box-emu.bin", data: image(3500000, { chipId: 9, minRev: 0 }) },
+  { offset: 0xc20000, name: "esp-box-emu-updater.bin", data: image(420000, { chipId: 9, minRev: 0 }) },
 ];
 
 await test("chipKey / parseOffset / describePort", () => {
@@ -95,15 +106,15 @@ await test("parseManifest: the game core files (tab5-emu)", () => {
 });
 
 await test("localOffsets: flasher_args.json, else the layout", () => {
-  const args = JSON.stringify({ flash_files: { "0x2000": "bootloader/bootloader.bin", "0xe20000": "updater/tab5-emu-updater.bin" } });
+  const args = JSON.stringify({ flash_files: { "0x0": "bootloader/bootloader.bin", "0xc20000": "updater/esp-box-emu-updater.bin" } });
   const out = localOffsets([
     { name: "flasher_args.json", data: new TextEncoder().encode(args) },
     { name: "bootloader.bin", data: new Uint8Array(1) },
-    { name: "tab5-emu-updater.bin", data: new Uint8Array(1) },
-    { name: "tab5-emu.bin", data: new Uint8Array(1) },
+    { name: "esp-box-emu-updater.bin", data: new Uint8Array(1) },
+    { name: "esp-box-emu.bin", data: new Uint8Array(1) },
     { name: "other.bin", data: new Uint8Array(1) },
-  ], { "tab5-emu.bin": 0x20000 });
-  assert.deepEqual(out.map((f) => [f.name, f.offset]), [["bootloader.bin", 0x2000], ["tab5-emu-updater.bin", 0xe20000], ["tab5-emu.bin", 0x20000], ["other.bin", NaN]]);
+  ], { "esp-box-emu.bin": 0x20000 });
+  assert.deepEqual(out.map((f) => [f.name, f.offset]), [["bootloader.bin", 0x0], ["esp-box-emu-updater.bin", 0xc20000], ["esp-box-emu.bin", 0x20000], ["other.bin", NaN]]);
   assert.throws(() => localOffsets([{ name: "flasher_args.json", data: "{" }]), /not valid JSON/);
 });
 
@@ -122,14 +133,23 @@ await test("checkImages: the Tab5's full flash passes, keeping NVS", () => {
   assert.deepEqual(r.kept.map((p) => p.label), ["nvs"]);
 });
 
+await test("checkImages: the box's full flash (with its updater) passes, keeping NVS", () => {
+  const r = checkImages(boxFiles(), "esp32s3", 2);
+  assert.deepEqual(r.errors, []);
+  assert.deepEqual(r.kept.map((p) => p.label), ["nvs"]);
+});
+
 await test("checkImages: refuses what would not boot or would overwrite NVS", () => {
   const withFile = (f) => { const fs = tab5Files(); fs.push(f); return fs; };
   assert.match(checkImages(withFile({ offset: 0xa000, name: "nvs.bin", data: new Uint8Array(16) }), "esp32p4").errors.join(), /overwrite the nvs partition/);
   const s3 = tab5Files(); s3[3] = { ...s3[3], data: image(1000, { chipId: 9 }) };
   assert.match(checkImages(s3, "esp32p4").errors.join(), /another chip/);
   assert.match(checkImages(tab5Files(), "esp32p4", 300).errors.join(), /v0\.1 to v1\.99, not on this chip's v3\.0/);
-  const big = tab5Files(); big[4] = { ...big[4], data: image((2 << 20) + 1) };
-  assert.match(checkImages(big, "esp32p4").errors.join(), /larger than the ota_1 partition/);
+  const big = tab5Files(); big[3] = { ...big[3], data: image(0x7e0000 + 1) };
+  assert.match(checkImages(big, "esp32p4").errors.join(), /larger than the ota_0 partition/);
+  // (the box: an updater too big for its slot)
+  const bigUpdater = boxFiles(); bigUpdater[4] = { ...bigUpdater[4], data: image((2 << 20) + 1, { chipId: 9, minRev: 0 }) };
+  assert.match(checkImages(bigUpdater, "esp32s3").errors.join(), /larger than the ota_1 partition/);
   const notApp = tab5Files(); notApp[3] = { ...notApp[3], data: new Uint8Array(100) };
   assert.match(checkImages(notApp, "esp32p4").errors.join(), /not an app image/);
   const overlap = tab5Files(); overlap[1] = { ...overlap[1], offset: 0x8000 };

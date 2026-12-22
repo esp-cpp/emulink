@@ -563,50 +563,74 @@ def _install_shared_core(args, path: str) -> int:
     return 0
 
 
+def _wait_for_updater(serial: str) -> Link:
+    """The device back as its updater app, after ENTER_UPDATER."""
+    time.sleep(2)
+    link = Link(serial)
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            link.open(5)
+            if "updater" in link.product.lower():
+                return link
+            link.close()
+        except LinkError:
+            pass
+        if time.monotonic() > deadline:
+            raise LinkError("the updater did not show up")
+        time.sleep(1)
+
+
 def cmd_ota(args) -> int:
-    """Flash a new app over USB. On the Tab5 (no second emulator slot) the
-    emulator reboots into the updater app first, which takes the image. A
-    build with core files (cores/ next to the app) copies those to the card
-    first (or, when the device is in the updater already, which has no file
-    service, once the new firmware is up)."""
+    """Flash a new app over USB. A firmware that updates itself (its discovery
+    lists the espp OTA service: tab5-emu with two emulator slots) takes the
+    image while it runs; the others (esp-box-emu, a Tab5 still on the
+    partition table with the updater app) reboot into the updater app first,
+    which takes it. A build with core files (cores/ next to the app) copies
+    those to the card first (or, when the device is in the updater already,
+    which has no file service, once the new firmware is up)."""
     espp_tools.load("espp_ota", "ota")
     from espp_ota.client import OtaClient  # type: ignore
+    from espp_ota.protocol import PROTOCOL as OTA_PROTOCOL, OtaError  # type: ignore
 
     image = open(args.binary, "rb").read()
+    image_sha = image[APP_ELF_SHA256_OFFSET:APP_ELF_SHA256_OFFSET + 32].hex()
     cores = None if args.no_cores else _core_files(args.binary, image)
     link = _open(args)
     serial = link.serial  # (the updater and the new firmware are this same device)
+    in_updater = "updater" in link.product.lower()
+    # (an emulator serving the OTA service updates itself; an updater serves it too)
+    discovery = None if in_updater else OtaClient(link).discover(timeout_ms=5000)
+    in_place = bool(discovery) and any(m.protocol == OTA_PROTOCOL for m in discovery.modules)
     # (the updater app has the OTA and system services only, no card files)
-    cores_after = bool(cores) and "updater" in link.product.lower()
+    cores_after = bool(cores) and in_updater
     try:
+        if in_place and Control(link).status().get("state") == "game":
+            # (the emulator refuses to write its flash under a game)
+            raise ValueError("a game is running: quit it first (emulink quit)")
         if cores and not cores_after:
             _push_core_files(Control(link), cores)
-        if "updater" not in link.product.lower():
+        if in_place:
+            print("the emulator takes the update itself (its OTA service)")
+        elif not in_updater:
             print("rebooting into the updater ...")
             Control(link).enter_updater()
             link.close()
-            time.sleep(2)
-            link = Link(serial)
-            deadline = time.monotonic() + 30
-            while True:
-                try:
-                    link.open(5)
-                    if "updater" in link.product.lower():
-                        break
-                    link.close()
-                except LinkError:
-                    pass
-                if time.monotonic() > deadline:
-                    raise LinkError("the updater did not show up")
-                time.sleep(1)
+            link = _wait_for_updater(serial)
         print(f"flashing {args.binary} ({len(image)} bytes) via {link.product} ...")
-        OtaClient(link, progress=_progress("ota")).flash(image, image_size=len(image))
+        try:
+            OtaClient(link, progress=_progress("ota")).flash(image, image_size=len(image))
+        except OtaError as e:
+            raise LinkError(f"the update failed: {e} (the firmware running stays)") from e
         print("done: the device restarts into the new firmware")
     finally:
         link.close()
     if args.wait:
+        # (an emulator that took the image itself restarts a moment after its
+        # reply: until then it is the old firmware that answers)
+        time.sleep(3 if in_place else 1)
         link = Link(serial)
-        last_error = None
+        last_error, running = None, None
         deadline = time.monotonic() + args.wait
         while time.monotonic() < deadline:
             try:
@@ -614,19 +638,25 @@ def cmd_ota(args) -> int:
                 if "updater" not in link.product.lower():
                     c = Control(link)
                     st = c.status()
-                    print(f"up: {st['firmware']} ({st['built']}, elf {st.get('elf_sha256', '?')}) on {st['partition']}")
-                    if cores and cores["elf_sha256"].startswith(st.get("elf_sha256", "-")):
-                        if cores_after:
-                            _push_core_files(c, cores)
-                        _prune_core_files(c, cores)
-                    link.close()
-                    return 0
+                    running = st.get("elf_sha256") or ""
+                    if running and image_sha.startswith(running):
+                        print(f"up: {st['firmware']} ({st['built']}, elf {running}) on {st['partition']}")
+                        if cores and cores["elf_sha256"].startswith(running):
+                            if cores_after:
+                                _push_core_files(c, cores)
+                            _prune_core_files(c, cores)
+                        link.close()
+                        return 0
                 link.close()
             except (LinkError, ControlError) as e:
                 last_error = e
                 link.close()
             time.sleep(1)
-        print(f"the new firmware did not come up ({last_error})", file=sys.stderr)
+        if running:
+            print(f"the device runs elf {running}, not the new firmware ({image_sha[:16]}): "
+                  "it may have rolled back (see `emulink status` / `emulink log`)", file=sys.stderr)
+        else:
+            print(f"the new firmware did not come up ({last_error})", file=sys.stderr)
         return 1
     if cores_after:
         print("core files: not copied (no --wait): run `emulink cores` once the new firmware is up")
@@ -753,7 +783,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("build", help="the build folder (or its cores/ folder), or a <core>.core file")
     s.add_argument("--force", action="store_true", help="copy every file, also those already there at their size")
     s.set_defaults(fn=cmd_cores)
-    s = sub.add_parser("ota", help="flash a new app (build/<app>.bin) over USB")
+    s = sub.add_parser("ota", help="flash a new app (build/<app>.bin) over USB: through the emulator's own OTA "
+                                   "service where it has one, else its updater app")
     s.add_argument("binary")
     s.add_argument("--wait", type=float, default=90, help="seconds to wait for it to come up (0 = do not)")
     s.add_argument("--no-cores", action="store_true", help="do not copy the build's core files (cores/) to the card")

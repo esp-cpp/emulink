@@ -4,4 +4,9 @@ dependencies:
   espp/coredump: '>=1.4.2'
   espp/dispatcher: '>=1.4.2'
   espp/monitor: '>=1.4.2'
+  # the OTA service: only required (CMakeLists.txt) for a board that sets
+  # EMULINK_OTA
+  espp/ota:
+    version: '>=1.4.2'
+    require: no
   espp/system: '>=1.4.2'

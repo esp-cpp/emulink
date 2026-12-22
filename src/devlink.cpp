@@ -1,8 +1,11 @@
 #include "devlink.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <iterator>
+#include <mutex>
+#include <thread>
 
 #include <esp_attr.h>
 #include <esp_ota_ops.h>
@@ -25,6 +28,180 @@
 
 void DevLink::send(std::span<const uint8_t> frame) { BoxEmu::get().vendor_write(frame); }
 
+namespace {
+// the app's update listener / guard, and whether the OTA module is up
+std::mutex s_update_mutex;
+DevLink::UpdateListener s_update_listener;
+DevLink::UpdateGuard s_update_guard;
+bool s_updates_in_place = false;
+
+#if DEVLINK_HAS_OTA
+// The app slot an update would write, if it can hold this app: at least the
+// size of the slot it runs from. On the Tab5's older layout ota_1 is a 1 MB
+// updater app, which an emulator image must never overwrite.
+const esp_partition_t *update_slot() {
+  const esp_partition_t *running = esp_ota_get_running_partition();
+  const esp_partition_t *next = esp_ota_get_next_update_partition(nullptr);
+  if (!running || !next || next == running || next->size < running->size) return nullptr;
+  return next;
+}
+#endif
+} // namespace
+
+bool DevLink::updates_in_place() {
+  std::lock_guard<std::mutex> lk(s_update_mutex);
+  return s_updates_in_place;
+}
+
+void DevLink::set_update_listener(UpdateListener listener) {
+  std::lock_guard<std::mutex> lk(s_update_mutex);
+  s_update_listener = std::move(listener);
+}
+
+void DevLink::report_update(const UpdateStatus &status) {
+  UpdateListener listener;
+  {
+    std::lock_guard<std::mutex> lk(s_update_mutex);
+    listener = s_update_listener;
+  }
+  if (listener) listener(status);
+}
+
+void DevLink::set_update_guard(UpdateGuard guard) {
+  std::lock_guard<std::mutex> lk(s_update_mutex);
+  s_update_guard = std::move(guard);
+}
+
+std::string DevLink::update_refused() {
+  UpdateGuard guard;
+  {
+    std::lock_guard<std::mutex> lk(s_update_mutex);
+    guard = s_update_guard;
+  }
+  return guard ? guard() : std::string();
+}
+
+#if DEVLINK_HAS_OTA
+DevLinkOta::DevLinkOta()
+    : service_(ota_, espp::OtaService::Config{
+                         .send = [this](std::span<const uint8_t> frame) { on_reply(frame); },
+                         // (time for the screen to say so before the restart)
+                         .restart_delay = std::chrono::milliseconds(1500),
+                         .on_update_finished = [this] { finished_ = true; },
+                         .log_level = espp::Logger::Verbosity::INFO,
+                     }) {}
+
+// Every reply goes out through here: what it said tells how a request went.
+void DevLinkOta::on_reply(std::span<const uint8_t> frame) {
+  {
+    espp::stream_frame::StreamParser parser;
+    const auto frames = parser.feed(frame);
+    std::lock_guard<std::mutex> lk(reply_mutex_);
+    for (const auto &f : frames) {
+      using T = espp::OtaService::MessageType;
+      if (f.type == static_cast<uint8_t>(T::Ok)) {
+        last_ok_ = true;
+      } else if (f.type == static_cast<uint8_t>(T::Error)) {
+        last_ok_ = false;
+        const auto info = espp::detail::ota_stream::parse_error(f);
+        last_code_ = info ? info->code : 0;
+        last_error_ = info ? info->message : "unknown error";
+      }
+    }
+  }
+  DevLink::send(frame);
+}
+
+void DevLinkOta::handle(const espp::stream_frame::Frame &frame) {
+  if (frame.module != module_id() || frame.is_reply()) return;
+  using T = espp::OtaService::MessageType;
+  using Stage = UpdateStatus::Stage;
+  const auto type = static_cast<T>(frame.type);
+  const bool writes = type == T::Begin || type == T::Data || type == T::Finish || type == T::MarkValid ||
+                      type == T::MarkInvalid;
+  const bool had_session = ota_.session_active();
+  if (type == T::Begin && frame.payload.size() == 4) {
+    // The screen first: Play stops starting games, and the erase holds the
+    // LVGL lock (the screen) for seconds.
+    DevLink::report_update({.stage = Stage::PREPARING, .total = espp::stream_frame::get_u32(frame.payload)});
+  }
+  if (writes) {
+    if (const auto why = DevLink::update_refused(); !why.empty()) {
+      if (type == T::Begin) DevLink::report_update({.stage = Stage::NONE});
+      on_reply(espp::detail::ota_stream::make_error(static_cast<uint32_t>(std::errc::operation_not_permitted),
+                                                    fmt::format("refused: {}", why), module_id()));
+      return;
+    }
+  }
+  if (type == T::Begin) {
+    // (the GUI's task draws it meanwhile)
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  } else if (type == T::Finish && had_session) {
+    // (the check reads the whole image back, under the lock: a second or so)
+    DevLink::report_update(
+        {.stage = Stage::VERIFYING, .written = (uint32_t)ota_.bytes_written(), .total = (uint32_t)ota_.image_size()});
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  {
+    std::lock_guard<std::mutex> lk(reply_mutex_);
+    last_ok_ = false;
+    last_code_ = 0;
+    last_error_.clear();
+  }
+  finished_ = false;
+  guarded_.handle(frame);
+  bool ok;
+  uint32_t code;
+  std::string error;
+  {
+    std::lock_guard<std::mutex> lk(reply_mutex_);
+    ok = last_ok_;
+    code = last_code_;
+    error = last_error_;
+  }
+  const auto written = static_cast<uint32_t>(ota_.bytes_written());
+  const auto total = static_cast<uint32_t>(ota_.image_size());
+  switch (type) {
+  case T::Begin:
+    if (ok) {
+      DevLink::report_update({.stage = Stage::WRITING, .written = 0, .total = total});
+    } else if (code == static_cast<uint32_t>(std::errc::device_or_resource_busy)) {
+      // a session an earlier host left behind, which the host aborts before
+      // it begins again
+      DevLink::report_update({.stage = Stage::NONE});
+    } else {
+      DevLink::report_update({.stage = Stage::FAILED, .message = error});
+    }
+    break;
+  case T::Data:
+    last_data_us_ = esp_timer_get_time();
+    if (ok) DevLink::report_update({.stage = Stage::WRITING, .written = written, .total = total});
+    else if (had_session) DevLink::report_update({.stage = Stage::FAILED, .message = error});
+    break;
+  case T::Finish:
+    if (finished_) DevLink::report_update({.stage = Stage::RESTARTING, .written = written, .total = total});
+    else if (had_session) DevLink::report_update({.stage = Stage::FAILED, .message = error});
+    break;
+  case T::Abort:
+    // a transfer stopped by its host (else a session an earlier host left
+    // behind, cleared before a new BEGIN: nothing to show)
+    if (had_session && esp_timer_get_time() - last_data_us_ < 10'000'000) {
+      DevLink::report_update({.stage = Stage::FAILED, .message = "the update was cancelled"});
+    }
+    break;
+  default:
+    break;
+  }
+}
+
+void DevLinkOta::on_rx_overflow() {
+  if (service_.on_rx_overflow()) {
+    DevLink::report_update(
+        {.stage = UpdateStatus::Stage::FAILED, .message = "bytes from the PC were lost; the update was stopped"});
+  }
+}
+#endif
+
 DevLink::DevLink(const Config &config) {
   auto &emu = BoxEmu::get();
   worker_ = std::make_unique<espp::DispatcherWorker>(espp::DispatcherWorker::Config{
@@ -32,7 +209,7 @@ DevLink::DevLink(const Config &config) {
       .on_overflow =
           [this]() {
 #if DEVLINK_HAS_OTA
-            if (ota_service_) ota_service_->on_rx_overflow();
+            if (ota_) ota_->on_rx_overflow();
 #endif
           },
       // ~3.5 KB used at the high-water mark (file transfers, core dump reads);
@@ -66,12 +243,18 @@ DevLink::DevLink(const Config &config) {
   worker_->register_module(*system_service_);
   worker_->register_module(*monitor_service_);
 #if DEVLINK_HAS_OTA
-  ota_ = std::make_unique<espp::Ota>(espp::Ota::Config{});
-  ota_service_ = std::make_unique<espp::OtaService>(*ota_, espp::OtaService::Config{
-                                                               .send = &DevLink::send,
-                                                           });
-  ota_guarded_ = std::make_unique<FlashGuarded<espp::OtaService>>(*ota_service_);
-  worker_->register_module(*ota_guarded_);
+  if (const esp_partition_t *slot = update_slot()) {
+    ota_ = std::make_unique<DevLinkOta>();
+    worker_->register_module(*ota_);
+    std::lock_guard<std::mutex> lk(s_update_mutex);
+    s_updates_in_place = true;
+    fmt::print("devlink: updates go to {} ({} KB) through the OTA service\n", slot->label, slot->size / 1024);
+  } else {
+    const esp_partition_t *next = esp_ota_get_next_update_partition(nullptr);
+    fmt::print("devlink: no OTA service: the other app slot ({}) cannot hold this app; updates go through the "
+               "updater (ENTER_UPDATER)\n",
+               next ? next->label : "none");
+  }
 #endif
   worker_->serve_discovery(config.device_name, config.firmware);
   emu.set_vendor_rx([this](std::span<const uint8_t> data) {

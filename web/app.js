@@ -717,6 +717,9 @@ function debounce(fn, ms) {
 
 // ----------------------------------------------------------------- system --
 async function loadSystem() {
+  $("updateHow").textContent = otaModule()
+    ? "This emulator takes the new firmware itself, while it runs (quit a game first), and shows the progress on its screen. The espp OTA console opens in a new tab to send it (build/<app>.bin); the emulator restarts into it when it is in."
+    : "The emulator restarts into its updater, and the espp OTA console opens in a new tab to send the new firmware (build/<app>.bin).";
   const info = await guarded(() => state.ctl.info());
   const rows = [];
   const add = (k, v) => { if (v != null && v !== "") rows.push(h("dt", {}, k), h("dd", {}, v)); };
@@ -787,8 +790,21 @@ async function handOff(app, moduleId) {
   toast("The device was handed to " + app + "; connect again here when you are done.");
 }
 
+// The device's own OTA service, if it updates itself (discovery lists it:
+// tab5-emu with two emulator slots); else the update goes through its
+// updater app (esp-box-emu, a Tab5 on the older partition table)
+const otaModule = () => state.discovery?.modules.find((m) => m.protocol === "espp.ota") || null;
+
 async function updateFirmware() {
-  if (!(await confirmModal("Update the firmware?", "The emulator restarts into its updater (a running game is left without saving). The espp OTA console then opens in a new tab: pick build/<app>.bin there.", "Restart into the updater"))) return;
+  const ota = otaModule();
+  if (ota) {
+    // (it does not write its flash under a game: the OTA console would only be told so)
+    if (state.status?.state === "game") { toast("A game is running: quit it first, then update.", true); return; }
+    if (!(await confirmModal("Update the firmware?", "The espp OTA console opens in a new tab: pick build/<app>.bin there. The emulator takes it while it runs, shows the progress on its screen, and restarts into it when it is in.", "Open the OTA console"))) return;
+    await handOff("ota_console.html", ota.id);
+    return;
+  }
+  if (!(await confirmModal("Update the firmware?", "The emulator restarts into its updater (a running game is quit without saving). The espp OTA console then opens in a new tab: pick build/<app>.bin there.", "Restart into the updater"))) return;
   const tab = window.open("about:blank", "_blank");
   if (!tab) { toast("Allow pop-ups for this page to open the OTA console", true); return; }
   const url = handoffUrl("ota_console.html", MODULE.OTA);
@@ -816,8 +832,9 @@ async function reboot(bootloader) {
 const LAYOUTS = {
   "esp-box-emu": { "bootloader.bin": 0x0, "partition-table.bin": 0x8000, "ota_data_initial.bin": 0x10000,
                    "esp-box-emu.bin": 0x20000, "esp-box-emu-updater.bin": 0xc20000 },
+  // (two emulator slots since the in-app OTA: no updater app)
   "tab5-emu": { "bootloader.bin": 0x2000, "partition-table.bin": 0x9000, "ota_data_initial.bin": 0x10000,
-                "tab5-emu.bin": 0x20000, "tab5-emu-updater.bin": 0xe20000 },
+                "tab5-emu.bin": 0x20000 },
 };
 const CHIP_BY_IMAGE_ID = Object.fromEntries(Object.entries(CHIPS).map(([k, c]) => [c.imageChipId, k]));
 // the commit in a firmware version ("v1.0.0-33-gd0f808b", or CI's bare "d0f808b")

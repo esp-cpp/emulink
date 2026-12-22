@@ -8,7 +8,8 @@ of them use, as a submodule of each (at `components/emulink`).
 - **Firmware** (an ESP-IDF component, `emulink`):
   - `DevLink` ([include/devlink.hpp](include/devlink.hpp)): the espp
     dispatcher on the USB vendor interface, with the espp system, monitor and
-    coredump services, and the last panic kept across the reset.
+    coredump services, the OTA service on a board with two emulator slots,
+    and the last panic kept across the reset.
   - `RemoteControl` ([include/remote_control.hpp](include/remote_control.hpp)):
     the test control (module `0x20`, `emu.control`): status, the game list,
     launch / quit, buttons, touch, save states, screenshots, the SD card's
@@ -33,6 +34,39 @@ link its USB vendor interface (`vendor_write`, `set_vendor_rx`,
 `usb_prepare_for_rom_download`), the LVGL lock (`lvgl_mutex`), and the
 scripted input (`set_remote_buttons`, `set_remote_touch`, `frame_to_screen`).
 
+### Firmware updates
+
+Two ways, and the hosts (`emulink ota`, the web console) pick one by what
+the device's discovery lists:
+
+- **The emulator updates itself** (tab5-emu): its partition table has two
+  emulator slots, and the project turns the OTA service on:
+
+  ```cmake
+  idf_build_set_property(EMULINK_OTA ON)   # before project()
+  ```
+
+  DevLink serves the espp OTA service (module 0, `espp.ota`), which writes
+  the slot the firmware is not running from and restarts into it. It does
+  so only where that slot can hold the running app
+  (`DevLink::updates_in_place()`): on a device still on a table whose
+  `ota_1` is a small updater app, the service stays off, and the updater
+  stays. Its flash writes run under the LVGL lock (`FlashGuarded`), and
+  are refused while a game runs (`RemoteControl` sets
+  `DevLink::set_update_guard()`).
+- **Through an updater app** (esp-box-emu, whose app cannot write its own
+  flash; a Tab5 on the older table): the test control's `ENTER_UPDATER`
+  restarts into the updater in `ota_1`, which takes the image.
+
+Either way the app can show it on its screen: `DevLink::set_update_listener()`
+gets each step (`UpdateStatus`: preparing, `written` of `total` bytes,
+checking, restarting, failed with why, or restarting into the updater), on
+the link's task. The app stores it and draws it from its GUI task: the link
+may hold the LVGL lock, and the screen holds still while the flash is
+written. Before restarting into the updater, `ENTER_UPDATER` waits (a few
+seconds at most) for the launcher's update screen (`Gui::update_shown()`),
+quitting a running game for it.
+
 ## emulink
 
 ```sh
@@ -44,7 +78,7 @@ python -m emulink press a               # buttons
 python -m emulink tap 640 360           # touch (screen pixels)
 python -m emulink drag --frame 100 90 200 90 --ms 400   # in screenshot pixels
 python -m emulink screenshot -o shot.png
-python -m emulink ota build/app.bin     # the firmware, through the updater
+python -m emulink ota build/app.bin     # the firmware (to the emulator, or through its updater)
 python -m emulink cores build           # the build's game core files, to the SD card
 python -m emulink cores genesis.core    # one emulator-SDK core file, to the shared folder
 ```
@@ -53,9 +87,10 @@ tab5-emu keeps its game cores' code on the SD card, in files that only the
 build that made them can load (`build/cores/`, listed in `cores.json`; on the
 card `/sdcard/cores/<the first 8 hex digits of the ELF SHA-256>/`).
 `emulink ota` copies a build's files before the update and deletes other
-builds' folders after it; `emulink cores` does that for the firmware already
-running; on a device that is in the updater already (no file service there)
-`emulink ota` copies them once the new firmware is up. STATUS reports where
+builds' folders after it (once the new firmware is up: it waits for the
+device to run the image's ELF); `emulink cores` does that for the firmware
+already running; on a device that is in the updater already (no file
+service there) `emulink ota` copies them once the new firmware is up. STATUS reports where
 they go and which files the firmware needs (`cores: {dir, files: {name:
 size}}`, null for a firmware without them), and why the last game did not
 start (`launch_error`, with `launch_failures` counting them), which `emulink
