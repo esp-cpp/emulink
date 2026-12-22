@@ -554,7 +554,14 @@ public:
         fail("this device updates in place (the OTA service, module 0)");
         break;
       }
-      if (!boot_updater_next()) {
+      // (a flash write: under the LVGL lock, as FlashGuarded's, so no
+      // display transfer ends in the middle of it)
+      bool switched;
+      {
+        std::lock_guard<std::recursive_mutex> lk(BoxEmu::lvgl_mutex());
+        switched = boot_updater_next();
+      }
+      if (!switched) {
         fail("no updater app (ota_1), or otadata could not be written");
         break;
       }
