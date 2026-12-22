@@ -17,6 +17,14 @@ VERSION = 1
 FLAG_REPLY = 0x01
 FLAG_CORRELATION = 0x02
 MAX_PAYLOAD = 4096
+#: The header's parts: magic, flags, module, type; the correlation id (when
+#: FLAG_CORRELATION); the payload's length. Then the payload and the CRC.
+BASE_HEADER = 5
+CORRELATION_LEN = 2
+LENGTH_LEN = 4
+CRC_LEN = 4
+#: The longest frame.
+MAX_FRAME = BASE_HEADER + CORRELATION_LEN + LENGTH_LEN + MAX_PAYLOAD + CRC_LEN
 
 
 @dataclass
@@ -64,10 +72,10 @@ class Parser:
                 return frames
             if i:
                 del self._buf[:i]
-            if len(self._buf) < 5:
+            if len(self._buf) < BASE_HEADER:
                 return frames
             flags = self._buf[2]
-            hdr = 5 + (2 if flags & FLAG_CORRELATION else 0) + 4
+            hdr = BASE_HEADER + (CORRELATION_LEN if flags & FLAG_CORRELATION else 0) + LENGTH_LEN
             if len(self._buf) < hdr:
                 return frames
             corr = struct.unpack_from("<H", self._buf, 5)[0] if flags & FLAG_CORRELATION else None
@@ -75,7 +83,7 @@ class Parser:
             if length > MAX_PAYLOAD:
                 del self._buf[:2]  # not a frame: resync past this magic
                 continue
-            total = hdr + length + 4
+            total = hdr + length + CRC_LEN
             if len(self._buf) < total:
                 return frames
             crc = struct.unpack_from("<I", self._buf, hdr + length)[0]

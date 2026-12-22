@@ -16,7 +16,7 @@ endif()
 idf_component_register(
   INCLUDE_DIRS "include"
   SRCS "src/devlink.cpp"
-  PRIV_REQUIRES esp_system
+  PRIV_REQUIRES esp_system esp_timer
   REQUIRES app_update coredump dispatcher monitor system ${emulink_board})
 # no OTA service in the emulators: an update goes through the updater app in
 # ota_1 (the Tab5's app does not fit twice; the box runs its code from PSRAM,

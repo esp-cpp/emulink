@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+import random
 import os
 import time
 from collections import deque
@@ -59,7 +60,9 @@ class Link:
         self._ep_out = None
         self._parser = _f.Parser()
         self._pending: Deque[_f.Frame] = deque()
-        self._corr = itertools.count(1)
+        # (from anywhere: a reply to a host killed before reading it must not
+        # pass for the reply to this one's first request)
+        self._corr = itertools.count(random.randrange(0x10000))
         self.product = ""
 
     # -- lifecycle -------------------------------------------------------------
@@ -101,6 +104,14 @@ class Link:
         except (NotImplementedError, core.USBError):
             pass
         util.claim_interface(self._dev, self._itf)
+        # A frame an earlier host cut off (killed while sending it) would take
+        # our requests' bytes as the rest of it, up to a frame's length: the
+        # device answered nothing (firmware without the receive-gap reset).
+        # Zeros hold no frame magic, so a device waiting for none drops them.
+        try:
+            self._ep_out.write(bytes(_f.MAX_FRAME), timeout=2000)
+        except core.USBError:
+            pass
         return self
 
     def close(self) -> None:

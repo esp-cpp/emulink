@@ -6,6 +6,7 @@
 
 #include <esp_attr.h>
 #include <esp_ota_ops.h>
+#include <esp_timer.h>
 #include <sdkconfig.h>
 #if CONFIG_IDF_TARGET_ARCH_XTENSA
 #include <esp_cpu_utils.h>
@@ -73,7 +74,20 @@ DevLink::DevLink(const Config &config) {
   worker_->register_module(*ota_guarded_);
 #endif
   worker_->serve_discovery(config.device_name, config.firmware);
-  emu.set_vendor_rx([this](std::span<const uint8_t> data) { worker_->push(data); });
+  emu.set_vendor_rx([this](std::span<const uint8_t> data) {
+    // A frame cut off (the host killed while sending it) would take the bytes of the requests after it as
+    // its own until its length was made up -- up to 4 KB: nothing answered. The host writes a frame at
+    // once, so a pause in the bytes means a new frame: drop whatever was half received. Only when the
+    // worker has taken all the bytes before the pause, though: request_reset() drops the queued ones too,
+    // and those may be whole frames (the web console keeps several requests in flight) that a busy worker
+    // hasn't read yet. (Only this task pushes, so the queue can't grow between the two calls.)
+    const int64_t now = esp_timer_get_time();
+    if (now - last_rx_us_ > kRxGapUs && worker_->queued_bytes() == 0) {
+      worker_->request_reset();
+    }
+    last_rx_us_ = now;
+    worker_->push(data);
+  });
 }
 
 DevLink::~DevLink() { BoxEmu::get().set_vendor_rx(nullptr); }

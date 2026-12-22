@@ -98,7 +98,14 @@ public:
   static std::string last_panic();
 
 protected:
+  /// A pause in the bytes from the host longer than this drops a half-received
+  /// frame (a host killed in the middle of one): see the constructor. (A
+  /// second: TinyUSB's task can itself stall for a while in the middle of a
+  /// frame, e.g. in an SD card write for the USB drive.)
+  static constexpr int64_t kRxGapUs = 1000 * 1000;
+
   std::unique_ptr<espp::DispatcherWorker> worker_;
+  int64_t last_rx_us_ = 0; // (TinyUSB's task's: the only one that receives)
   espp::CoreDump core_dump_;
   std::unique_ptr<espp::CoreDumpService> core_dump_service_;
   std::unique_ptr<FlashGuarded<espp::CoreDumpService>> core_dump_guarded_;

@@ -35,6 +35,8 @@ export const ROOT = "/sdcard";
 const MAGIC0 = 0x54, MAGIC1 = 0x4f;
 const VERSION = 1, FLAG_REPLY = 0x01, FLAG_CORRELATION = 0x02;
 export const MAX_PAYLOAD = 4096;
+/** The longest frame: the header with a correlation id (5 + 2 + 4), the payload, the CRC. */
+export const MAX_FRAME = 5 + 2 + 4 + MAX_PAYLOAD + 4;
 
 const CRC_TABLE = (() => {
   const t = new Uint32Array(256);
@@ -110,7 +112,9 @@ export class UsbLink {
     this.iface = null; this.epIn = null; this.epOut = null;
     this.parser = new Parser();
     this.waiters = new Map(); // correlation -> {module, resolve, reject, timer, types}
-    this.corr = 1;
+    // (from anywhere: a reply to a page closed before reading it must not pass
+    // for the reply to this one's first request)
+    this.corr = Math.floor(Math.random() * 0xffff);
     this.reading = false;
     this.onclose = null;
     this.sendQueue = Promise.resolve(); // frames go out whole, in order
@@ -151,6 +155,14 @@ export class UsbLink {
     await d.claimInterface(found.itf);
     if (found.alt !== 0) await d.selectAlternateInterface(found.itf, found.alt);
     this.iface = found.itf; this.epIn = found.inEp.endpointNumber; this.epOut = found.outEp.endpointNumber;
+    // A frame an earlier host cut off (closed while sending it) would take our
+    // requests' bytes as the rest of it, up to a frame's length: firmware
+    // without the receive-gap reset (the updaters, older emulators) answered
+    // nothing. Zeros hold no frame magic, so a device waiting for none drops them.
+    await Promise.race([
+      d.transferOut(this.epOut, new Uint8Array(MAX_FRAME)).catch(() => {}),
+      new Promise((resolve) => setTimeout(resolve, 2000)),
+    ]);
     this.readLoop();
     return this;
   }
