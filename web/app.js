@@ -811,6 +811,12 @@ async function updateFirmware() {
   // the updater comes up with the same serial: it is the OTA console's to open
   state.autoReconnect = false;
   try { await state.ctl.enterUpdater(); } catch (e) { state.autoReconnect = true; tab.close(); toast(e.message || String(e), true); return; }
+  // It answers first, then shows the update on its screen (quitting a game
+  // for it) and restarts: the OTA console opens once the emulator is gone,
+  // or it could find the emulator instead of the updater.
+  toast("The emulator restarts into its updater…");
+  const link = state.link;
+  for (let i = 0; i < 100 && state.link === link; i++) await new Promise((r) => setTimeout(r, 100));
   await disconnect();
   tab.location.href = url;
 }
