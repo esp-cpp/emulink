@@ -103,6 +103,7 @@ DevLinkOta::DevLinkOta()
 
 // Every reply goes out through here: what it said tells how a request went.
 void DevLinkOta::on_reply(std::span<const uint8_t> frame) {
+  if (quiet_) return;
   {
     espp::stream_frame::StreamParser parser;
     const auto frames = parser.feed(frame);
@@ -145,6 +146,13 @@ void DevLinkOta::handle(const espp::stream_frame::Frame &frame) {
   const bool writes = type == T::Begin || type == T::Data || type == T::Finish || type == T::MarkValid ||
                       type == T::MarkInvalid;
   const bool had_session = ota_.session_active();
+  if (writes && restarting_) {
+    // the slot a BEGIN would erase is the one that boots now
+    on_reply(espp::detail::ota_stream::make_error(static_cast<uint32_t>(std::errc::operation_not_permitted),
+                                                  "refused: the device is about to restart into its new firmware",
+                                                  module_id()));
+    return;
+  }
   if (type == T::Begin && frame.payload.size() == 4) {
     // The screen first: Play stops starting games, and the erase holds the
     // LVGL lock (the screen) for seconds.
@@ -165,8 +173,11 @@ void DevLinkOta::handle(const espp::stream_frame::Frame &frame) {
     head_.insert(head_.end(), frame.payload.begin(), frame.payload.begin() + take);
     if (head_.size() == kHeadSize) {
       if (const auto why = refuse_image(); !why.empty()) {
-        std::error_code ec;
-        ota_.abort(ec); // (the slot it erased is not the one that boots)
+        // the session goes, the service's hold on it too (the slot it erased
+        // is not the one that boots); the reply is the one below
+        quiet_ = true;
+        service_.on_rx_overflow();
+        quiet_ = false;
         on_reply(espp::detail::ota_stream::make_error(static_cast<uint32_t>(std::errc::operation_not_permitted), why,
                                                       module_id()));
         DevLink::report_update(
@@ -223,8 +234,12 @@ void DevLinkOta::handle(const espp::stream_frame::Frame &frame) {
     else if (had_session) DevLink::report_update({.stage = Stage::FAILED, .message = error});
     break;
   case T::Finish:
-    if (finished_) DevLink::report_update({.stage = Stage::RESTARTING, .written = written, .total = total});
-    else if (had_session) DevLink::report_update({.stage = Stage::FAILED, .message = error});
+    if (finished_) {
+      restarting_ = true;
+      DevLink::report_update({.stage = Stage::RESTARTING, .written = written, .total = total});
+    } else if (had_session) {
+      DevLink::report_update({.stage = Stage::FAILED, .message = error});
+    }
     break;
   case T::Abort:
     // an update its host stopped, from BEGIN on (not the cleanup of a session

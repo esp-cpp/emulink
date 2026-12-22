@@ -133,7 +133,9 @@ protected:
   bool last_ok_{false};      ///< the last reply was OK (else ERROR, with last_error_)
   uint32_t last_code_{0};    ///< (errno-like: std::errc)
   std::string last_error_;
-  bool finished_{false};     ///< a FINISH went through: the restart is on its way
+  bool finished_{false};     ///< this FINISH went through
+  bool restarting_{false};   ///< one did: the restart is on its way, and nothing more is written
+  bool quiet_{false};        ///< the service's replies are dropped (its session ended from here)
   bool stale_abort_{false};  ///< a BEGIN met a session an earlier host left: its ABORT is the cleanup
   /// the image's first bytes, up to its EmulinkAppDesc
   static constexpr size_t kHeadSize = EmulinkAppDesc::kImageOffset + sizeof(EmulinkAppDesc);

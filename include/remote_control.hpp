@@ -966,17 +966,21 @@ protected:
 
   /// ENTER_UPDATER, answered: the screen says so before the restart (the
   /// launcher's update screen; a running game is quit for it, as QUIT would,
-  /// unless the pause menu holds the main loop). The updater takes it from
-  /// there.
+  /// unless the pause menu holds the main loop; one still starting is quit
+  /// once it is there). The updater takes it from there.
   void restart_into_updater() {
     DevLink::report_update({.stage = UpdateStatus::Stage::TO_UPDATER});
-    if (current_cart()) {
-      main_.run([&] {
-        if (auto *cart = current_cart()) cart->request_quit();
-      }, std::chrono::seconds(2));
-    }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool quit = false;
     while (!gui_.update_shown() && std::chrono::steady_clock::now() < deadline) {
+      if (!quit && current_cart()) {
+        quit = true;
+        // (again: a game's start takes the update's screen away)
+        DevLink::report_update({.stage = UpdateStatus::Stage::TO_UPDATER});
+        main_.run([&] {
+          if (auto *cart = current_cart()) cart->request_quit();
+        }, std::chrono::seconds(2));
+      }
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
     // LVGL lets go of its lock with no transfer to the display in flight:
