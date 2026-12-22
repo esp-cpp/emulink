@@ -38,3 +38,6 @@ idf_component_register(
 target_compile_definitions(${COMPONENT_LIB} PUBLIC DEVLINK_HAS_OTA=${emulink_has_ota})
 # keep the last panic's reason across the reset (DevLink::last_panic())
 target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_panic_handler" "-Wl,--wrap=panic_abort")
+# the image's EmulinkAppDesc (devlink.hpp): nothing refers to it, so the
+# linker is told to keep it (ESP-IDF's custom app description)
+target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,-u,emulink_app_desc")

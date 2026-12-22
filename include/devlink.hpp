@@ -5,6 +5,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include "coredump.hpp"
 #include "coredump_service.hpp"
@@ -25,6 +26,28 @@
 #include "ota.hpp"
 #include "ota_service.hpp"
 #endif
+
+/// What an emulator image says about itself, at a fixed place in it: ESP-IDF's
+/// custom app description (.rodata_custom_desc), right after esp_app_desc_t,
+/// so the first DATA of an update holds it. Every firmware with emulink
+/// carries one (devlink.cpp). A device with two emulator slots has no updater
+/// app to fall back on: an image that cannot update itself (one from before
+/// the in-app OTA, or built without EMULINK_OTA) would leave it with no way
+/// to update over USB again (its ENTER_UPDATER would boot the other emulator
+/// slot, or itself). So the OTA service takes only images with kFlagOta, and
+/// emulink ota checks it before it sends one.
+struct EmulinkAppDesc {
+  static constexpr uint32_t kMagic = 0x4B4C4D45; ///< "EMLK" (little endian)
+  /// in the image: its header (24 bytes), the first segment's (8), esp_app_desc_t (256)
+  static constexpr uint32_t kImageOffset = 0x120;
+  static constexpr uint8_t kVersion = 1;
+  static constexpr uint8_t kFlagOta = 0x01; ///< serves the OTA service itself (DEVLINK_HAS_OTA)
+  uint32_t magic;
+  uint8_t version;
+  uint8_t flags;
+  uint16_t reserved;
+};
+static_assert(sizeof(EmulinkAppDesc) == 8);
 
 /// A firmware update's progress, for the app's screen (DevLink::set_update_listener()).
 struct UpdateStatus {
@@ -100,6 +123,8 @@ public:
 
 protected:
   void on_reply(std::span<const uint8_t> frame);
+  /// Why the image whose first bytes are head_ must not go in ("" if it may)
+  std::string refuse_image() const;
 
   espp::Ota ota_{espp::Ota::Config{}};
   espp::OtaService service_;
@@ -109,7 +134,10 @@ protected:
   uint32_t last_code_{0};    ///< (errno-like: std::errc)
   std::string last_error_;
   bool finished_{false};     ///< a FINISH went through: the restart is on its way
-  int64_t last_data_us_{0};  ///< when the last DATA came (an ABORT soon after cancels a transfer)
+  bool stale_abort_{false};  ///< a BEGIN met a session an earlier host left: its ABORT is the cleanup
+  /// the image's first bytes, up to its EmulinkAppDesc
+  static constexpr size_t kHeadSize = EmulinkAppDesc::kImageOffset + sizeof(EmulinkAppDesc);
+  std::vector<uint8_t> head_;
 };
 #endif
 
@@ -161,9 +189,9 @@ public:
   static bool updates_in_place();
 
   /// What the app's screen shows of an update: called with each change, on
-  /// the link's task (or the USB task's, for a link overflow). Keep it short
-  /// and leave LVGL alone: store it for the GUI's task (the caller may hold
-  /// the LVGL lock, or be the USB task, which must not wait for it).
+  /// the link's worker task (a link overflow is handled there too), or on
+  /// the test control's (ENTER_UPDATER). Keep it short and leave LVGL alone:
+  /// store it for the GUI's task (the caller may hold the LVGL lock).
   using UpdateListener = std::function<void(const UpdateStatus &status)>;
   static void set_update_listener(UpdateListener listener);
   /// Report an update's progress to the listener (the OTA service's, and the

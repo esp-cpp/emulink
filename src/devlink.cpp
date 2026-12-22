@@ -28,6 +28,16 @@
 
 void DevLink::send(std::span<const uint8_t> frame) { BoxEmu::get().vendor_write(frame); }
 
+// What this image says about itself (see EmulinkAppDesc): the linker keeps it
+// (-u emulink_app_desc, CMakeLists.txt) and puts it right after the app's
+// esp_app_desc_t.
+extern "C" const __attribute__((section(".rodata_custom_desc"), used)) EmulinkAppDesc emulink_app_desc = {
+    .magic = EmulinkAppDesc::kMagic,
+    .version = EmulinkAppDesc::kVersion,
+    .flags = DEVLINK_HAS_OTA ? EmulinkAppDesc::kFlagOta : uint8_t(0),
+    .reserved = 0,
+};
+
 namespace {
 // the app's update listener / guard, and whether the OTA module is up
 std::mutex s_update_mutex;
@@ -112,6 +122,21 @@ void DevLinkOta::on_reply(std::span<const uint8_t> frame) {
   DevLink::send(frame);
 }
 
+std::string DevLinkOta::refuse_image() const {
+  EmulinkAppDesc desc;
+  std::memcpy(&desc, head_.data() + EmulinkAppDesc::kImageOffset, sizeof(desc));
+  const char *why = nullptr;
+  if (desc.magic != EmulinkAppDesc::kMagic) {
+    why = "this image is not an emulator with the in-app update (one from before it, or another app)";
+  } else if (!(desc.flags & EmulinkAppDesc::kFlagOta)) {
+    why = "this firmware does not take updates itself";
+  }
+  if (!why) return "";
+  return fmt::format("refused: {}. This device has no updater app to fall back on: it could not be updated over USB "
+                     "again. Flash it over serial (idf.py flash, or the web console's Full flash) if you mean to",
+                     why);
+}
+
 void DevLinkOta::handle(const espp::stream_frame::Frame &frame) {
   if (frame.module != module_id() || frame.is_reply()) return;
   using T = espp::OtaService::MessageType;
@@ -133,7 +158,25 @@ void DevLinkOta::handle(const espp::stream_frame::Frame &frame) {
       return;
     }
   }
+  if (type == T::Data && had_session && head_.size() < kHeadSize) {
+    // The image's first bytes, up to its EmulinkAppDesc (the first DATA holds
+    // them): one that cannot update itself does not go in.
+    const size_t take = std::min(kHeadSize - head_.size(), frame.payload.size());
+    head_.insert(head_.end(), frame.payload.begin(), frame.payload.begin() + take);
+    if (head_.size() == kHeadSize) {
+      if (const auto why = refuse_image(); !why.empty()) {
+        std::error_code ec;
+        ota_.abort(ec); // (the slot it erased is not the one that boots)
+        on_reply(espp::detail::ota_stream::make_error(static_cast<uint32_t>(std::errc::operation_not_permitted), why,
+                                                      module_id()));
+        DevLink::report_update(
+            {.stage = Stage::FAILED, .message = "refused: that firmware cannot update itself (flash it over serial)"});
+        return;
+      }
+    }
+  }
   if (type == T::Begin) {
+    head_.clear();
     // (the GUI's task draws it meanwhile)
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
   } else if (type == T::Finish && had_session) {
@@ -163,18 +206,19 @@ void DevLinkOta::handle(const espp::stream_frame::Frame &frame) {
   const auto total = static_cast<uint32_t>(ota_.image_size());
   switch (type) {
   case T::Begin:
+    stale_abort_ = false;
     if (ok) {
       DevLink::report_update({.stage = Stage::WRITING, .written = 0, .total = total});
     } else if (code == static_cast<uint32_t>(std::errc::device_or_resource_busy)) {
       // a session an earlier host left behind, which the host aborts before
-      // it begins again
+      // it begins again: that ABORT is no cancelled update
+      stale_abort_ = true;
       DevLink::report_update({.stage = Stage::NONE});
     } else {
       DevLink::report_update({.stage = Stage::FAILED, .message = error});
     }
     break;
   case T::Data:
-    last_data_us_ = esp_timer_get_time();
     if (ok) DevLink::report_update({.stage = Stage::WRITING, .written = written, .total = total});
     else if (had_session) DevLink::report_update({.stage = Stage::FAILED, .message = error});
     break;
@@ -183,11 +227,12 @@ void DevLinkOta::handle(const espp::stream_frame::Frame &frame) {
     else if (had_session) DevLink::report_update({.stage = Stage::FAILED, .message = error});
     break;
   case T::Abort:
-    // a transfer stopped by its host (else a session an earlier host left
-    // behind, cleared before a new BEGIN: nothing to show)
-    if (had_session && esp_timer_get_time() - last_data_us_ < 10'000'000) {
+    // an update its host stopped, from BEGIN on (not the cleanup of a session
+    // an earlier host left, before a new BEGIN)
+    if (had_session && !stale_abort_) {
       DevLink::report_update({.stage = Stage::FAILED, .message = "the update was cancelled"});
     }
+    stale_abort_ = false;
     break;
   default:
     break;

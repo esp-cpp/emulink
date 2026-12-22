@@ -421,6 +421,25 @@ def cmd_coredump(args) -> int:
 # esp_app_desc_t::app_elf_sha256 in an app image: after the image header (24
 # bytes) and the first segment's (8), at 0x90 in the descriptor
 APP_ELF_SHA256_OFFSET = 0xB0
+# EmulinkAppDesc (include/devlink.hpp): what an emulator image says about
+# itself, right after its esp_app_desc_t: u32 magic "EMLK", u8 version, u8
+# flags (bit 0: it serves the OTA service itself)
+EMULINK_DESC_OFFSET = 0x120
+EMULINK_DESC_MAGIC = b"EMLK"
+EMULINK_FLAG_OTA = 0x01
+
+
+def _cannot_update_itself(image: bytes) -> Optional[str]:
+    """Why an image could not take the next update itself (None if it can).
+    A device with two emulator slots has no updater app to fall back on: such
+    an image would leave it with no way to update over USB (its own OTA
+    service refuses it too)."""
+    desc = image[EMULINK_DESC_OFFSET:EMULINK_DESC_OFFSET + 8]
+    if len(desc) < 8 or desc[:4] != EMULINK_DESC_MAGIC:
+        return "it is not an emulator image with the in-app update (one from before it, or another app)"
+    if not desc[5] & EMULINK_FLAG_OTA:
+        return "that firmware does not take updates itself (built without EMULINK_OTA)"
+    return None
 
 
 def _read_cores(folder: str) -> dict:
@@ -605,6 +624,12 @@ def cmd_ota(args) -> int:
     # (the updater app has the OTA and system services only, no card files)
     cores_after = bool(cores) and in_updater
     try:
+        if in_place:
+            why = _cannot_update_itself(image)
+            if why:
+                raise ValueError(f"{args.binary}: {why}. This device has no updater app to fall back on, so it "
+                                 "could not be updated over USB again (it refuses the image too). Flash it over "
+                                 "serial (idf.py flash, or the web console's Full flash) if you mean to.")
         if in_place and Control(link).status().get("state") == "game":
             # (the emulator refuses to write its flash under a game)
             raise ValueError("a game is running: quit it first (emulink quit)")

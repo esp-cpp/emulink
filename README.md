@@ -58,6 +58,18 @@ the device's discovery lists:
   flash; a Tab5 on the older table): the test control's `ENTER_UPDATER`
   restarts into the updater in `ota_1`, which takes the image.
 
+A device with two emulator slots has no updater to fall back on, so it only
+takes an image that can update itself in turn. Every emulink firmware says
+so in its image: `EmulinkAppDesc` (devlink.hpp), ESP-IDF's custom app
+description, at 0x120 (right after `esp_app_desc_t`): `"EMLK"`, a version,
+and flags (bit 0: it serves the OTA service). The OTA service checks it in
+the first DATA and refuses anything else (an image from before the in-app
+OTA, built without `EMULINK_OTA`, or another app): that firmware's
+`ENTER_UPDATER` would boot the other emulator slot, or itself, and USB
+updates would be over until a serial flash. `emulink ota` checks it before
+sending. A serial flash (`idf.py flash`, the web console's Full flash) still
+installs anything.
+
 Either way the app can show it on its screen: `DevLink::set_update_listener()`
 gets each step (`UpdateStatus`: preparing, `written` of `total` bytes,
 checking, restarting, failed with why, or restarting into the updater), on

@@ -17,7 +17,7 @@
 //
 // Header only, for the app's main: it builds against the app's own
 // cart.hpp (Cart), gui.hpp (Gui: the launcher, with its update screen,
-// update_shown()) and settings.hpp, and the board's BoxEmu.
+// update_shown() / update_active()) and settings.hpp, and the board's BoxEmu.
 
 #include <algorithm>
 #include <cctype>
@@ -326,14 +326,18 @@ public:
         break;
       }
       const std::string match(text);
-      bool found = false, drive = false;
+      bool found = false, drive = false, updating = false;
       on_main([&] {
         // (the PC has the card: the ROM is not there to load)
         if ((drive = BoxEmu::get().usb_msc_host_has_card())) return;
+        // (as Play: no game while the update screen is up, an update's or
+        // its result's; it would stay over the game)
+        if ((updating = gui_.update_active())) return;
         found = select(match) && (gui_.ready_to_play(true), true);
         if (found) set_launch_error(""); // (from here on: this launch's)
       }, std::chrono::seconds(2));
       if (drive) fail("the PC has the SD card (emulink drive off)");
+      else if (updating) fail("a firmware update is on the screen (it goes once done, or with a tap after a failure)");
       else if (!found) fail(fmt::format("no game matches '{}'", match));
       else json(fmt::format("{{\"rom\":{}}}", quote(gui_.get_selected_rom()->rom_path)));
       break;
