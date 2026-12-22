@@ -70,11 +70,12 @@ struct UpdateStatus {
 };
 
 /// A module whose requests touch the flash (erase / write / read), run under
-/// the launcher's LVGL lock. While the flash is busy the cache is off and only
-/// interrupt handlers placed in internal RAM run; the display's SPI "transfer
-/// done" interrupt is one and calls into LVGL (flash / PSRAM): a screen update
-/// finishing during an OTA erase panics (esp-box-emu). LVGL waits for its
-/// transfers before it lets go of the lock, so none is in flight meanwhile.
+/// the launcher's LVGL lock: no drawing starts while the flash is busy. The
+/// cache is off then and only interrupt handlers in internal RAM run. The
+/// display's "transfer done" interrupt calls into LVGL (flash / PSRAM), so it
+/// must not be one of them (CONFIG_SPI_MASTER_ISR_IN_IRAM off, no IRAM flag):
+/// it waits until the flash is done. The lock alone does not keep it out: the
+/// last strip of a screen update can still be in flight when LVGL lets go.
 template <espp::DispatcherModuleConcept Module> class FlashGuarded {
 public:
   explicit FlashGuarded(Module &module) : module_(module) {}
@@ -176,7 +177,8 @@ public:
   static void send(std::span<const uint8_t> frame);
 
   /// The running image booted after an update and has not been confirmed
-  /// yet: confirm it (call once the app is up). No-op otherwise.
+  /// yet: confirm it (call once the app is up, its USB device too: without it
+  /// no other update could come in). No-op otherwise.
   static void mark_app_valid();
 
   /// After a panic reset: what it was ("reason (detail) at PC on core N"),

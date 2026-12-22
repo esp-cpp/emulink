@@ -26,6 +26,11 @@
 
 #include "box-emu.hpp"
 
+#if DEVLINK_HAS_OTA && CONFIG_SPI_FLASH_ROM_IMPL && CONFIG_ESPTOOLPY_FLASHFREQ_120M
+// (an sdkconfig from before the option was turned off keeps it on)
+#error "CONFIG_SPI_FLASH_ROM_IMPL: the ROM's flash driver does not know the 120 MHz timing, its writes leave garbage: turn it off (idf.py menuconfig, or delete sdkconfig)"
+#endif
+
 void DevLink::send(std::span<const uint8_t> frame) { BoxEmu::get().vendor_write(frame); }
 
 // What this image says about itself (see EmulinkAppDesc): the linker keeps it
@@ -339,8 +344,15 @@ void DevLink::mark_app_valid() {
   esp_ota_img_states_t state;
   const esp_partition_t *running = esp_ota_get_running_partition();
   if (running && esp_ota_get_state_partition(running, &state) == ESP_OK && state == ESP_OTA_IMG_PENDING_VERIFY) {
-    esp_ota_mark_app_valid_cancel_rollback();
-    fmt::print("devlink: the updated firmware is up; marked valid\n");
+    const esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
+    // (read back: the entry, written over, decides what boots next)
+    if (err == ESP_OK && esp_ota_get_state_partition(running, &state) == ESP_OK && state == ESP_OTA_IMG_VALID) {
+      fmt::print("devlink: the updated firmware is up; marked valid\n");
+    } else {
+      fmt::print("devlink: the updated firmware is up but could NOT be marked valid ({}): the next reset goes back to "
+                 "the firmware before it\n",
+                 esp_err_to_name(err));
+    }
   }
 }
 

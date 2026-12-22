@@ -52,7 +52,7 @@ const IMAGE_MAGIC = 0xe9;        // first byte of a bootloader / app image
 // [magic u16 0x50AA][type u8][subtype u8][offset u32][size u32][label 16][flags u32],
 // closed by an MD5 entry (magic 0xEBEB) or erased flash (0xFF)
 const PART_MAGIC = 0x50aa, PART_MD5_MAGIC = 0xebeb, PART_ENTRY_SIZE = 32;
-const PART_TYPE_APP = 0x00, PART_TYPE_DATA = 0x01, PART_SUBTYPE_NVS = 0x02;
+const PART_TYPE_APP = 0x00, PART_TYPE_DATA = 0x01, PART_SUBTYPE_NVS = 0x02, PART_SUBTYPE_OTA = 0x00;
 
 /** "ESP32-P4", "esp32p4", "ESP32-P4 (revision v1.3)" -> "esp32p4". */
 export function chipKey(s) {
@@ -114,16 +114,22 @@ export function parseManifest(input) {
  * A manifest's game core files (tab5-emu: code it loads from the SD card, in
  * files only its own build can use), or null if it has none:
  * { elf_sha256, files: [{ path: "cores/<name>", file: "<name>", size }],
- *   shared: [{ path, file, size, header_sha256 }] } -- shared: core files any
- * build can use (emulator-SDK cores), for the card's shared folder, copied
- * where the card's differs (the SHA-256 of their 512-byte header, which holds
- * the CRCs of the rest).
+ *   shared: [{ path, file, size, header_sha256, placeholder }] } -- shared: core
+ * files any build can use (emulator-SDK cores), for the card's shared folder,
+ * copied where the card's differs (the SHA-256 of their 512-byte header, which
+ * holds the CRCs of the rest). placeholder: a core built without the game it
+ * is made from (isPlaceholderCore), which never replaces one built with it.
  */
+const CORE_VERSION_OFFSET = 84, PLACEHOLDER = "no game";
+/** Whether a core file's first bytes (its header) say it was built without the game it is made from. */
+export const isPlaceholderCore = (header) => header.length >= CORE_VERSION_OFFSET + PLACEHOLDER.length &&
+  String.fromCharCode(...header.subarray(CORE_VERSION_OFFSET, CORE_VERSION_OFFSET + PLACEHOLDER.length)) === PLACEHOLDER;
+
 function parseCores(c) {
   if (c == null) return null;
   if (typeof c !== "object" || Array.isArray(c)) throw new Error("manifest.json's cores is not an object");
   if (typeof c.elf_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(c.elf_sha256)) throw new Error("manifest.json's cores names no ELF SHA-256");
-  if (!Array.isArray(c.files) || !c.files.length) throw new Error("manifest.json's cores lists no files");
+  if (!Array.isArray(c.files)) throw new Error("manifest.json's cores.files is not a list");
   const file = (f, i, what) => {
     const m = f && typeof f.path === "string" && /^cores\/([A-Za-z0-9_][A-Za-z0-9._-]*)$/.exec(f.path);
     if (!m || m[1].includes("..")) throw new Error("manifest.json's " + what + " #" + (i + 1) + " is not cores/<a plain file name>");
@@ -135,8 +141,10 @@ function parseCores(c) {
   const shared = (c.shared_files || []).map((f, i) => {
     if (typeof f?.header_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(f.header_sha256))
       throw new Error("manifest.json's shared core file #" + (i + 1) + " has no header_sha256");
-    return Object.assign(file(f, i, "shared core file"), { header_sha256: f.header_sha256 });
+    return Object.assign(file(f, i, "shared core file"), { header_sha256: f.header_sha256, placeholder: f.placeholder === true });
   });
+  // (a build whose cores are all emulator-SDK ones has shared files only)
+  if (!files.length && !shared.length) throw new Error("manifest.json's cores lists no files");
   return { elf_sha256: c.elf_sha256, files, shared };
 }
 
@@ -233,6 +241,11 @@ export function checkImages(files, chip, rev = null) {
     catch (e) { errors.push(pt.name + " is not a partition table: " + e.message); }
   }
   const kept = partitions ? partitions.filter((p) => p.type === PART_TYPE_DATA && p.subtype === PART_SUBTYPE_NVS) : [];
+  // the OTA data says which slot boots: without a blank one, an update's slot
+  // stays the one, whatever is written to the first
+  const otadata = (partitions || []).find((p) => p.type === PART_TYPE_DATA && p.subtype === PART_SUBTYPE_OTA);
+  if (otadata && !sorted.some((f) => f.offset === otadata.offset))
+    warnings.push("no OTA data among the images (ota_data_initial.bin, at " + hexAddr(otadata.offset) + "): the emulator that boots may be the one in the other slot");
   if (partitions) {
     for (const p of kept)
       for (const f of sorted)

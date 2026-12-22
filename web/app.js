@@ -2,7 +2,7 @@
 // landing page. Shared, byte for byte, by esp-box-emu and tab5-emu.
 import { BUTTONS, Control, ControlError, DEVICES, MODULE, PID, ROOT, UsbLink, VID, rgb565ToImageData } from "./link.js";
 import { CHIPS, MANIFEST_PATH, checkImages, chipKey, flashImages, hexAddr, imageHeader, localOffsets, parseManifest,
-         parseOffset, requestRomPort, romTransport } from "./flasher.js";
+         parseOffset, requestRomPort, romTransport, isPlaceholderCore } from "./flasher.js";
 
 const $ = (id) => document.getElementById(id);
 const h = (tag, attrs = {}, ...kids) => {
@@ -1163,7 +1163,7 @@ const cores = (() => {
   // a parsed manifest's (parseManifest, with its url) core files to copy
   const source = (m) => m?.cores ? { elf_sha256: m.cores.elf_sha256, version: m.version,
     files: m.cores.files.map((f) => ({ file: f.file, size: f.size, url: new URL(f.path, m.url).href })),
-    shared: (m.cores.shared || []).map((f) => ({ file: f.file, size: f.size, header_sha256: f.header_sha256,
+    shared: (m.cores.shared || []).map((f) => ({ file: f.file, size: f.size, header_sha256: f.header_sha256, placeholder: f.placeholder,
                                                  url: new URL(f.path, m.url).href })) } : null;
   const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
   // whether the card's shared file is the source's (its size and header)
@@ -1171,6 +1171,12 @@ const cores = (() => {
     if (sharedPresent?.get(f.file) !== f.size) return false;
     const head = await state.ctl.readRange(st.cores.shared_dir + "/" + f.file, 0, 512);
     return hex(await crypto.subtle.digest("SHA-256", head)) === f.header_sha256;
+  }
+  // whether the source's is a placeholder (a core built without its game) and
+  // the card's is not: that one, made from the player's own disc, stays
+  async function keepShared(st, f) {
+    if (!f.placeholder || !sharedPresent?.has(f.file)) return false;
+    return !isPlaceholderCore(await state.ctl.readRange(st.cores.shared_dir + "/" + f.file, 0, 512));
   }
 
   function note(cls, text) {
@@ -1243,7 +1249,7 @@ const cores = (() => {
       // the build's shared files the card does not have as they are
       const sharedTodo = [];
       if (st.cores.shared_dir) {
-        for (const f of src.shared || []) if (!(await sameShared(st, f))) sharedTodo.push(Object.assign({ dir: st.cores.shared_dir }, f));
+        for (const f of src.shared || []) if (!(await sameShared(st, f)) && !(await keepShared(st, f))) sharedTodo.push(Object.assign({ dir: st.cores.shared_dir }, f));
       }
       const todo = toCopy(src, st).map((f) => Object.assign({ dir }, f)).concat(sharedTodo);
       const total = todo.reduce((a, f) => a + f.size, 0);
@@ -1301,7 +1307,8 @@ const cores = (() => {
         f.file.includes("..") || typeof f.header_sha256 !== "string" || !byName.has(f.file));
       if (badShared.length) throw new Error("its cores.json lists a shared core file it lacks or names badly");
       picked = { elf_sha256: m.elf_sha256, files: m.files.map((f) => ({ file: f.file, size: byName.get(f.file).size, blob: byName.get(f.file) })),
-                 shared: sharedList.map((f) => ({ file: f.file, size: byName.get(f.file).size, header_sha256: f.header_sha256, blob: byName.get(f.file) })) };
+                 shared: sharedList.map((f) => ({ file: f.file, size: byName.get(f.file).size, header_sha256: f.header_sha256,
+                                                 placeholder: f.placeholder === true, blob: byName.get(f.file) })) };
     } catch (e) { note("err", "Cannot use that folder: " + errText(e) + "."); return; }
     if (!fits(picked, state.status)) {
       note("err", `That folder is another build's core files (ELF ${picked.elf_sha256.slice(0, 8)}); this firmware is ${state.status?.elf_sha256?.slice(0, 8) || "?"}.`);

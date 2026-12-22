@@ -13,13 +13,14 @@ import sys
 from pathlib import Path
 
 _HERE = Path(__file__).resolve()
-_REPO = _HERE.parents[3]  # tools/emulink/emulink/espp_tools.py -> the project
+_REPO = _HERE.parents[3]  # tools/emulink/emulink/espp_tools.py -> this repo
+_PROJECT = _REPO.parents[1]  # its emulator, which has it as components/emulink
 
 
 def _candidates(component: str):
     if os.environ.get("ESPP_DIR"):
         yield Path(os.environ["ESPP_DIR"]) / "components" / component / "python"
-    for base in (_REPO, _REPO / "updater"):
+    for base in (_PROJECT, _PROJECT / "updater", _REPO):
         yield base / "managed_components" / f"espp__{component}" / "python"
     yield Path.home() / "esp-cpp" / "espp" / "components" / component / "python"
 

@@ -189,9 +189,11 @@ public:
 
   /// Why the flash cannot take a firmware update now, "" if it can: a game
   /// is running (or starting). A flash write stalls whatever runs from flash
-  /// or PSRAM meanwhile, the game too.
+  /// or PSRAM meanwhile, the game too. Or the PC has the SD card: the restart
+  /// after the update would take its drive away, with what it still writes.
   std::string update_refusal() {
     if (current_cart() || gui_.ready_to_play()) return "a game is running (quit it first)";
+    if (BoxEmu::get().usb_msc_host_has_card()) return "the PC has the SD card (eject its drive first)";
     return "";
   }
 

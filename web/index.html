@@ -263,7 +263,7 @@
       <div class="grid cards">
         <article class="card wide">
           <h2>Full flash</h2>
-          <p class="muted">Writes every image of a build at its flash offset: bootloader, partition table, OTA data and the emulator. It goes through the chip's ROM download mode, with esptool-js. A firmware update only replaces the emulator; a full flash also brings the bootloader and partition table up to date (a device still on the layout with an updater gets its two emulator slots this way), and repairs an emulator that no longer starts. The SD card (games, saves, settings) is not touched, and neither is the NVS partition; on tab5-emu, the published build's game core files are copied to the card once the emulator is back.</p>
+          <p class="muted">Writes every image of a build at its flash offset: bootloader, partition table, OTA data and the emulator. It goes through the chip's ROM download mode, with esptool-js. A firmware update only replaces the emulator; a full flash also brings the bootloader and partition table up to date (a device still on the layout with an updater gets its two emulator slots this way), and repairs an emulator that no longer starts. The SD card (games, saves, settings) is not touched, and neither is the NVS partition; the published build's game core files are copied to the card once the emulator is back.</p>
           <dl class="kv">
             <dt>Published</dt><dd id="flashOffered">not checked yet</dd>
             <dt>Images</dt><dd id="flashFiles">—</dd>

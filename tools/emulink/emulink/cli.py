@@ -478,6 +478,20 @@ def _same_shared_file(c: Control, path: str, size: int, header_sha256: str) -> b
         hashlib.sha256(c.read_range(path, 0, SHARED_HEADER_SIZE)).hexdigest() == header_sha256
 
 
+# A core built without the game it is made from (tab5-emu's tpm.core, without
+# the disc) says so where its version is; cores.json marks it a placeholder
+_VERSION_OFFSET, _PLACEHOLDER = 84, b"no game"
+
+
+def _keeps_the_cards(c: Control, path: str, f: dict) -> bool:
+    """Whether `f` is a placeholder and the card's file is not: that one, made
+    from the player's own disc, stays."""
+    if not f.get("placeholder") or not c.stat(path):
+        return False
+    version = c.read_range(path, 0, SHARED_HEADER_SIZE)[_VERSION_OFFSET:]
+    return not version.startswith(_PLACEHOLDER)
+
+
 def _push_shared_files(c: Control, folder: str, shared_dir: str, files: list, force: bool = False) -> int:
     """Copy shared core files to their folder on the card (cores/, kept across
     firmware updates), each unless the card has the same file; the bytes
@@ -490,6 +504,9 @@ def _push_shared_files(c: Control, folder: str, shared_dir: str, files: list, fo
         local = os.path.join(folder, f["file"])
         path = f"{shared_dir}/{f['file']}"
         if not force and _same_shared_file(c, path, f["size"], f["header_sha256"]):
+            continue
+        if _keeps_the_cards(c, path, f):
+            print(f"{f['file']}: the card's stays (this build's was made without the game)")
             continue
         c.write_file(path, open(local, "rb").read(), _progress(f["file"]))
         pushed += f["size"]
@@ -623,10 +640,9 @@ def _with_screenshots(progress, link, percents):
 
 def cmd_ota(args) -> int:
     """Flash a new app over USB. A firmware that updates itself (its discovery
-    lists the espp OTA service: tab5-emu with two emulator slots) takes the
-    image while it runs; the others (esp-box-emu, a Tab5 still on the
-    partition table with the updater app) reboot into the updater app first,
-    which takes it. A build with core files (cores/ next to the app) copies
+    lists the espp OTA service: two emulator slots) takes the image while it
+    runs; one still on a partition table with the updater app reboots into
+    that first, which takes it. A build with core files (cores/ next to the app) copies
     those to the card first (or, when the device is in the updater already,
     which has no file service, once the new firmware is up)."""
     espp_tools.load("espp_ota", "ota")
@@ -715,6 +731,13 @@ def cmd_ota(args) -> int:
     if cores_after:
         print("core files: not copied (no --wait): run `emulink cores` once the new firmware is up")
     return 0
+
+
+def _percent(text: str) -> int:
+    n = int(text)
+    if not 0 <= n <= 100:
+        raise argparse.ArgumentTypeError(f"{n} is not a percent (0 to 100)")
+    return n
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -842,8 +865,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("binary")
     s.add_argument("--wait", type=float, default=90, help="seconds to wait for it to come up (0 = do not)")
     s.add_argument("--no-cores", action="store_true", help="do not copy the build's core files (cores/) to the card")
-    s.add_argument("--screenshot-at", type=int, action="append", metavar="PERCENT",
-                   help="save the device's update screen at this percent, to update-<percent>.png (may be repeated)")
+    s.add_argument("--screenshot-at", type=_percent, action="append", metavar="PERCENT",
+                   help="save the device's update screen at this percent (0 to 100), to update-<percent>.png (may be "
+                        "repeated); the firmware being replaced draws it")
     s.set_defaults(fn=cmd_ota)
     return p
 

@@ -2,8 +2,7 @@
 import assert from "node:assert/strict";
 import {
   CHIPS, UsbSerialPort, checkImages, chipKey, describePort, fixEsptoolChipDetect, imageHeader, localOffsets, md5Hex,
-  parseManifest, parseOffset, parsePartitionTable, romOverUsb, romTransport, securityInfoChipId,
-} from "../flasher.js";
+  parseManifest, parseOffset, parsePartitionTable, romOverUsb, romTransport, securityInfoChipId, isPlaceholderCore } from "../flasher.js";
 
 let n = 0;
 const test = async (name, fn) => { await fn(); n++; console.log("ok - " + name); };
@@ -89,6 +88,8 @@ await test("parseManifest: the game core files (tab5-emu)", () => {
   const bad = (cores) => () => parseManifest({ ...base, cores });
   assert.throws(bad({ elf_sha256: "123", files: [{ path: "cores/a.bin", size: 1 }] }), /SHA-256/);
   assert.throws(bad({ elf_sha256: sha, files: [] }), /lists no files/);
+  assert.throws(bad({ elf_sha256: sha, files: [], shared_files: [] }), /lists no files/);
+  assert.throws(bad({ elf_sha256: sha }), /not a list/);
   assert.throws(bad({ elf_sha256: sha, files: [{ path: "a.bin", size: 1 }] }), /plain file name/);
   assert.throws(bad({ elf_sha256: sha, files: [{ path: "cores/../x.bin", size: 1 }] }), /plain file name/);
   assert.throws(bad({ elf_sha256: sha, files: [{ path: "cores/a/b.bin", size: 1 }] }), /plain file name/);
@@ -98,7 +99,12 @@ await test("parseManifest: the game core files (tab5-emu)", () => {
   assert.deepEqual(m.cores.shared, []);
   const ms = parseManifest({ ...base, cores: { card_dir: "cores/81975828", elf_sha256: sha, files: [{ path: "cores/a.bin", size: 1 }],
     shared_files: [{ path: "cores/genesis.core", size: 684964, header_sha256: hs }] } });
-  assert.deepEqual(ms.cores.shared, [{ path: "cores/genesis.core", file: "genesis.core", size: 684964, header_sha256: hs }]);
+  assert.deepEqual(ms.cores.shared, [{ path: "cores/genesis.core", file: "genesis.core", size: 684964, header_sha256: hs, placeholder: false }]);
+  // a build whose cores are all shared ones (both emulators' now), one of them without its game
+  const all = parseManifest({ ...base, cores: { card_dir: "cores/81975828", elf_sha256: sha, files: [],
+    shared_files: [{ path: "cores/nes.core", size: 9, header_sha256: hs }, { path: "cores/tpm.core", size: 9, header_sha256: hs, placeholder: true }] } });
+  assert.deepEqual(all.cores.files, []);
+  assert.deepEqual(all.cores.shared.map((f) => [f.file, f.placeholder]), [["nes.core", false], ["tpm.core", true]]);
   const files = [{ path: "cores/a.bin", size: 1 }];
   assert.throws(bad({ elf_sha256: sha, files, shared_files: [{ path: "cores/n.core", size: 5 }] }), /header_sha256/);
   assert.throws(bad({ elf_sha256: sha, files, shared_files: [{ path: "cores/../n.core", size: 5, header_sha256: hs }] }), /plain file name/);
@@ -137,6 +143,17 @@ await test("checkImages: an older box build's full flash (with its updater) pass
   const r = checkImages(boxFiles(), "esp32s3", 2);
   assert.deepEqual(r.errors, []);
   assert.deepEqual(r.kept.map((p) => p.label), ["nvs"]);
+});
+
+await test("isPlaceholderCore: a core's header says it was built without its game", () => {
+  const header = (version) => { const h = new Uint8Array(512); [...version].forEach((c, i) => { h[84 + i] = c.charCodeAt(0); }); return h; };
+  assert.equal(isPlaceholderCore(header("no game: v2.0.0-31-gb8c7482")), true);
+  assert.equal(isPlaceholderCore(header("v2.0.0-31-gb8c7482")), false);
+  assert.equal(isPlaceholderCore(new Uint8Array(10)), false);
+});
+
+await test("checkImages: says so without the OTA data (an update's slot would go on booting)", () => {
+  assert.match(checkImages(tab5Files().filter((f) => f.offset !== 0x10000), "esp32p4").warnings.join(), /no OTA data/);
 });
 
 await test("checkImages: refuses what would not boot or would overwrite NVS", () => {
