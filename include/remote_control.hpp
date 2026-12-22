@@ -954,9 +954,10 @@ protected:
       return true;
     }
 #if CONFIG_IDF_TARGET_ESP32S3
-    // esp-box-emu: with the flash and PSRAM at 120 MHz the app's flash writes
-    // do not land; the bootloader (bootloader_components/updater_switch)
-    // writes the entry when it finds this, at the next reset
+    // an esp-box-emu on its older table: its bootloader (from before the two
+    // emulator slots) writes the entry itself when it finds this, at the next
+    // reset (it was for firmware whose flash driver was the ROM's: at 120 MHz
+    // that one's writes did not land)
     REG_WRITE(RTC_CNTL_STORE0_REG, 0x55504454u); // "UPDT"
     return true;
 #else

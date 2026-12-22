@@ -1,9 +1,8 @@
 // Full flash: every image of a build (bootloader, partition table, OTA data,
-// the emulator and its updater) written at its flash offset through the chip's
-// ROM download mode, with esptool-js (vendored as esptool-bundle.js). An OTA
-// update replaces the emulator only; a full flash also brings the bootloader,
-// the partition table and the updater up to date, and repairs a device whose
-// app no longer starts.
+// the emulator) written at its flash offset through the chip's ROM download
+// mode, with esptool-js (vendored as esptool-bundle.js). An OTA update replaces
+// the emulator only; a full flash also brings the bootloader and the partition
+// table up to date, and repairs a device whose app no longer starts.
 //
 // This module has no DOM: the plan (manifest, images, checks), the port the
 // ROM is reached on (Web Serial, or WebUSB where Web Serial cannot see it) and

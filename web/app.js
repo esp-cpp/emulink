@@ -790,9 +790,9 @@ async function handOff(app, moduleId) {
   toast("The device was handed to " + app + "; connect again here when you are done.");
 }
 
-// The device's own OTA service, if it updates itself (discovery lists it:
-// tab5-emu with two emulator slots); else the update goes through its
-// updater app (esp-box-emu, a Tab5 on the older partition table)
+// The device's own OTA service, if it updates itself (discovery lists it: two
+// emulator slots); else the update goes through its updater app (a device
+// still on its older partition table)
 const otaModule = () => state.discovery?.modules.find((m) => m.protocol === "espp.ota") || null;
 
 async function updateFirmware() {
@@ -835,10 +835,10 @@ async function reboot(bootloader) {
 // writes and verifies every image (flasher.js) and restarts the chip, which
 // comes back as the emulator and is reconnected.
 // Each emulator's build layout, for files picked without flasher_args.json
+// (two emulator slots since the in-app OTA: no updater app)
 const LAYOUTS = {
   "esp-box-emu": { "bootloader.bin": 0x0, "partition-table.bin": 0x8000, "ota_data_initial.bin": 0x10000,
-                   "esp-box-emu.bin": 0x20000, "esp-box-emu-updater.bin": 0xc20000 },
-  // (two emulator slots since the in-app OTA: no updater app)
+                   "esp-box-emu.bin": 0x20000 },
   "tab5-emu": { "bootloader.bin": 0x2000, "partition-table.bin": 0x9000, "ota_data_initial.bin": 0x10000,
                 "tab5-emu.bin": 0x20000 },
 };

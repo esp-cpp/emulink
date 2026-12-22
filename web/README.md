@@ -21,9 +21,9 @@ Edge offers it when the emulator is plugged in. It talks to the device's link
 - **System**: chip, partitions, reset reason, the services on the link,
   restart (or into download mode), and the firmware update with the espp
   OTA console: straight to the emulator where it updates itself (its
-  discovery lists the OTA service, module 0: tab5-emu with two emulator
-  slots), else through its updater app. The generic services open in their
-  espp web apps.
+  discovery lists the OTA service, module 0: two emulator slots), else
+  through its updater app (an older partition table). The generic services
+  open in their espp web apps.
   **Core files** (tab5-emu, see below) copies the running firmware's game
   core files to the SD card.
 - **Full flash**: every image of a build written through the chip's ROM
@@ -38,13 +38,12 @@ full flash (no DOM), `app.js` the page. It lives in esp-cpp/emulink (with
 
 ## Full flash
 
-A firmware update replaces the emulator only (tab5-emu writes its other
-slot itself; esp-box-emu's updater writes `ota_0`). A full flash writes
-every image of a build at its flash offset: bootloader, partition table, OTA
-data, the emulator and, on esp-box-emu, its updater. That brings the
-bootloader, partition table and updater up to date (a Tab5 on the older
-layout, with an updater in `ota_1`, gets its two emulator slots this way),
-and repairs an emulator that no longer starts. The chip is never erased as a whole: NVS and the core dump stay, and
+A firmware update replaces the emulator only (it writes its other slot
+itself). A full flash writes every image of a build at its flash offset:
+bootloader, partition table, OTA data and the emulator. That brings the
+bootloader and partition table up to date (a device on the older layout,
+with an updater in `ota_1`, gets its two emulator slots this way), and
+repairs an emulator that no longer starts. The chip is never erased as a whole: NVS and the core dump stay, and
 the SD card is not touched, except that a published build's core files
 (below) are copied to it once the emulator is back.
 

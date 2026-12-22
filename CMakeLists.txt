@@ -14,13 +14,12 @@ if(NOT emulink_board)
 endif()
 
 # The OTA service (module 0) in the emulator itself, for a board whose
-# partition table has two emulator slots (tab5-emu), before project():
+# partition table has two emulator slots (tab5-emu, esp-box-emu), before
+# project():
 #   idf_build_set_property(EMULINK_OTA ON)
-# Off, an update goes through the updater app in ota_1 (ENTER_UPDATER): the
-# box's app cannot write its own flash (it runs its code from PSRAM, with the
-# flash at 120 MHz its writes do not land). On, DevLink still serves it only
-# where the other slot can hold this app (DevLink::updates_in_place()): a
-# device on an older layout keeps its updater.
+# Off, an update goes through an updater app in ota_1 (ENTER_UPDATER). On,
+# DevLink still serves it only where the other slot can hold this app
+# (DevLink::updates_in_place()): a device on an older layout keeps its updater.
 idf_build_get_property(emulink_ota EMULINK_OTA)
 if(emulink_ota)
   set(emulink_has_ota 1)

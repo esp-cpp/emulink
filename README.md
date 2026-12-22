@@ -39,8 +39,8 @@ scripted input (`set_remote_buttons`, `set_remote_touch`, `frame_to_screen`).
 Two ways, and the hosts (`emulink ota`, the web console) pick one by what
 the device's discovery lists:
 
-- **The emulator updates itself** (tab5-emu): its partition table has two
-  emulator slots, and the project turns the OTA service on:
+- **The emulator updates itself** (tab5-emu, esp-box-emu): its partition
+  table has two emulator slots, and the project turns the OTA service on:
 
   ```cmake
   idf_build_set_property(EMULINK_OTA ON)   # before project()
@@ -53,10 +53,12 @@ the device's discovery lists:
   `ota_1` is a small updater app, the service stays off, and the updater
   stays. Its flash writes run under the LVGL lock (`FlashGuarded`), and
   are refused while a game runs (`RemoteControl` sets
-  `DevLink::set_update_guard()`).
-- **Through an updater app** (esp-box-emu, whose app cannot write its own
-  flash; a Tab5 on the older table): the test control's `ENTER_UPDATER`
-  restarts into the updater in `ota_1`, which takes the image.
+  `DevLink::set_update_guard()`). On an ESP32-S3 with its flash at 120 MHz,
+  keep `CONFIG_SPI_FLASH_ROM_IMPL` off: the ROM's flash driver does not know
+  that speed's timing, and its writes report success but leave garbage.
+- **Through an updater app** (a device still on its older table): the test
+  control's `ENTER_UPDATER` restarts into the updater in `ota_1`, which
+  takes the image.
 
 A device with two emulator slots has no updater to fall back on, so it only
 takes an image that can update itself in turn. Every emulink firmware says
@@ -91,6 +93,7 @@ python -m emulink tap 640 360           # touch (screen pixels)
 python -m emulink drag --frame 100 90 200 90 --ms 400   # in screenshot pixels
 python -m emulink screenshot -o shot.png
 python -m emulink ota build/app.bin     # the firmware (to the emulator, or through its updater)
+python -m emulink ota build/app.bin --screenshot-at 50   # and its screen half way, to update-50.png
 python -m emulink cores build           # the build's game core files, to the SD card
 python -m emulink cores genesis.core    # one emulator-SDK core file, to the shared folder
 ```

@@ -38,7 +38,7 @@ const tab5Files = () => [
   { offset: 0x10000, name: "ota_data_initial.bin", data: new Uint8Array(0x2000).fill(0xff) },
   { offset: 0x20000, name: "tab5-emu.bin", data: image(2506720) },
 ];
-// the box's: the emulator, and its updater app in ota_1
+// the box's before its two emulator slots: the emulator, and an updater app in ota_1
 const BOX_PT = partitionTable([
   ["nvs", 1, 2, 0x9000, 0x6000], ["phy_init", 1, 1, 0xf000, 0x1000], ["otadata", 1, 0, 0x10000, 0x2000],
   ["ota_0", 0, 0x10, 0x20000, 12 << 20], ["ota_1", 0, 0x11, 0xc20000, 2 << 20], ["coredump", 1, 3, 0xe20000, 0x10000],
@@ -133,7 +133,7 @@ await test("checkImages: the Tab5's full flash passes, keeping NVS", () => {
   assert.deepEqual(r.kept.map((p) => p.label), ["nvs"]);
 });
 
-await test("checkImages: the box's full flash (with its updater) passes, keeping NVS", () => {
+await test("checkImages: an older box build's full flash (with its updater) passes, keeping NVS", () => {
   const r = checkImages(boxFiles(), "esp32s3", 2);
   assert.deepEqual(r.errors, []);
   assert.deepEqual(r.kept.map((p) => p.label), ["nvs"]);

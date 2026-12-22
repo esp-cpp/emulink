@@ -600,6 +600,27 @@ def _wait_for_updater(serial: str) -> Link:
         time.sleep(1)
 
 
+def _with_screenshots(progress, link, percents):
+    """`progress` that also saves the device's screen at those percents, to
+    update-<percent>.png. The update has the link, so no other emulink can ask
+    for it meanwhile; the requests go between two of its frames."""
+    left = sorted(set(percents))
+
+    def cb(done: int, total: int) -> None:
+        progress(done, total)
+        if not left or not total or 100 * done < left[0] * total:
+            return
+        out = f"update-{left.pop(0)}.png"
+        try:
+            frame = Control(link).frame()
+            with open(out, "wb") as f:
+                f.write(frame_to_png(frame, frame.format == "rgb565be"))
+            print(f"\n{out}")
+        except (ControlError, LinkError, OSError) as e:  # (the update goes on)
+            print(f"\n{out}: {e}", file=sys.stderr)
+    return cb
+
+
 def cmd_ota(args) -> int:
     """Flash a new app over USB. A firmware that updates itself (its discovery
     lists the espp OTA service: tab5-emu with two emulator slots) takes the
@@ -643,8 +664,14 @@ def cmd_ota(args) -> int:
             link.close()
             link = _wait_for_updater(serial)
         print(f"flashing {args.binary} ({len(image)} bytes) via {link.product} ...")
+        progress = _progress("ota")
+        if args.screenshot_at:
+            if in_place:
+                progress = _with_screenshots(progress, link, args.screenshot_at)
+            else:  # (an updater draws straight to the panel: it has no picture to send)
+                print("--screenshot-at: not through an updater app", file=sys.stderr)
         try:
-            OtaClient(link, progress=_progress("ota")).flash(image, image_size=len(image))
+            OtaClient(link, progress=progress).flash(image, image_size=len(image))
         except OtaError as e:
             # (an updater has written over the emulator it replaces)
             raise LinkError(f"the update failed: {e} (" + ("the firmware running stays" if in_place else
@@ -815,6 +842,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("binary")
     s.add_argument("--wait", type=float, default=90, help="seconds to wait for it to come up (0 = do not)")
     s.add_argument("--no-cores", action="store_true", help="do not copy the build's core files (cores/) to the card")
+    s.add_argument("--screenshot-at", type=int, action="append", metavar="PERCENT",
+                   help="save the device's update screen at this percent, to update-<percent>.png (may be repeated)")
     s.set_defaults(fn=cmd_ota)
     return p
 
