@@ -646,7 +646,9 @@ def cmd_ota(args) -> int:
         try:
             OtaClient(link, progress=_progress("ota")).flash(image, image_size=len(image))
         except OtaError as e:
-            raise LinkError(f"the update failed: {e} (the firmware running stays)") from e
+            # (an updater has written over the emulator it replaces)
+            raise LinkError(f"the update failed: {e} (" + ("the firmware running stays" if in_place else
+                            "the device stays in its updater: send the update again") + ")") from e
         print("done: the device restarts into the new firmware")
     finally:
         link.close()
