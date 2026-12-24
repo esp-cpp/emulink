@@ -59,6 +59,10 @@
 #include "gui.hpp"
 #include "settings.hpp"
 
+/// The application's, if it has one: a restart is about to wait for the
+/// display's lock (it may arm a watchdog)
+extern "C" __attribute__((weak)) void emulink_restarting(void);
+
 /// Work for the main loop (the task that owns the launcher and the running
 /// cart), posted from other tasks; run() waits for it to be done.
 class MainQueue {
@@ -986,6 +990,8 @@ protected:
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
+    // (a hung game or launcher may never give it: the application's watchdog)
+    if (emulink_restarting) emulink_restarting();
     // LVGL lets go of its lock with no transfer to the display in flight:
     // the screen is whole when the panel is left alone
     std::lock_guard<std::recursive_mutex> lk(BoxEmu::lvgl_mutex());

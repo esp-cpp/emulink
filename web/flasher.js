@@ -578,6 +578,7 @@ export async function flashImages({ port, files, chip, esptool, log = () => {}, 
     let rev = null;
     try { rev = (await loader.chip.getMajorChipVersion(loader)) * 100 + (await loader.chip.getMinorChipVersion(loader)); } catch (_) {}
     log("Connected to the " + name + (rev != null ? " " + fmtRev(rev) : "") + ".");
+    await stopWatchdog(loader, def, log);
     const check = checkImages(files, chip, rev);
     if (check.errors.length) throw new Error(check.errors.join("; "));
     const sizes = files.map((f) => f.data.length), total = sizes.reduce((a, b) => a + b, 0);
@@ -600,6 +601,18 @@ export async function flashImages({ port, files, chip, esptool, log = () => {}, 
   } finally {
     await release(serial);
   }
+}
+
+// The RTC watchdog counts on through a USB reset into the ROM: one the firmware
+// has armed (a start or a restart it watches) would reset the chip in the middle
+// of the flash. esptool.py does the same.
+async function stopWatchdog(loader, def, log) {
+  const w = def.wdt;
+  try {
+    await loader.writeReg(w.wprotect, w.key);
+    await loader.writeReg(w.config0, 0);
+    await loader.writeReg(w.wprotect, 0);
+  } catch (e) { log("Could not stop the chip's watchdog (" + (e.message || e) + ")."); }
 }
 
 // Start the new firmware: clear the force-download flag, then the watchdog

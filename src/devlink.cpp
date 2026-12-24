@@ -458,7 +458,10 @@ extern "C" IRAM_ATTR void __wrap_panic_abort(const char *details) {
 }
 
 std::string DevLink::last_panic() {
-  if (esp_reset_reason() != ESP_RST_PANIC || s_last_panic.magic != kPanicMagic) {
+  // (a watchdog's panic has a reset reason of its own)
+  const auto reset = esp_reset_reason();
+  if ((reset != ESP_RST_PANIC && reset != ESP_RST_INT_WDT && reset != ESP_RST_TASK_WDT) ||
+      s_last_panic.magic != kPanicMagic) {
     return "";
   }
   s_last_panic.reason[sizeof(s_last_panic.reason) - 1] = 0;
