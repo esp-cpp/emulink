@@ -20,6 +20,7 @@
 // update_shown() / update_active()) and settings.hpp, and the board's BoxEmu.
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <condition_variable>
@@ -255,6 +256,10 @@ public:
     if (!message.empty()) launch_failures_++;
   }
 
+  /// Whether the launch the main loop is about to do came over the link
+  /// (asked once a launch): nobody may be there to answer a question.
+  bool take_host_launch() { return host_launch_.exchange(false); }
+
   void handle(const espp::stream_frame::Frame &frame) {
     if (frame.is_reply() || frame.module != kModule) {
       return;
@@ -340,7 +345,10 @@ public:
         // its result's; it would stay over the game)
         if ((updating = gui_.update_active())) return;
         found = select(match) && (gui_.ready_to_play(true), true);
-        if (found) set_launch_error(""); // (from here on: this launch's)
+        if (found) {
+          set_launch_error(""); // (from here on: this launch's)
+          host_launch_ = true;
+        }
       }, std::chrono::seconds(2));
       if (drive) fail("the PC has the SD card (emulink drive off)");
       else if (updating) fail("a firmware update is on the screen (it goes once done, or with a tap after a failure)");
@@ -413,13 +421,19 @@ public:
       }
       const bool save = static_cast<Type>(frame.type) == Type::SAVE;
       bool done = false, has_cart = false;
+      std::string why;
       on_main([&] {
         if (auto *cart = current_cart()) {
           has_cart = true;
           done = save ? cart->save_from_host(slot) : cart->load_from_host(slot);
+          // (a firmware whose carts say why)
+          [&](auto *c) {
+            if constexpr (requires { c->state_error(); }) why = c->state_error();
+          }(cart);
         }
       }, std::chrono::seconds(30));
       if (!has_cart) fail("no game is running");
+      else if (!done && !why.empty()) fail(why);
       else if (!done) fail(save ? fmt::format("saving to slot {} failed", slot)
                                 : fmt::format("slot {} has no state, or the game could not load it", slot));
       break;
@@ -1068,6 +1082,7 @@ protected:
   std::string game_folder_; ///< the folder it reads as it runs, if any
   std::string launch_error_; ///< why the last launch did not start (set_launch_error)
   uint32_t launch_failures_{0};
+  std::atomic<bool> host_launch_{false};
   std::string cores_json_{"null"}; ///< STATUS's cores (set_core_files(), set_shared_core_files())
   std::string core_dir_, shared_dir_;
   std::vector<std::pair<std::string, uint32_t>> core_files_, shared_files_;
