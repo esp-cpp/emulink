@@ -22,6 +22,7 @@
 #endif
 #include <esp_private/panic_internal.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/idf_additions.h>
 #include <freertos/task.h>
 
 #include "box-emu.hpp"
@@ -397,7 +398,9 @@ extern "C" IRAM_ATTR void __wrap_esp_panic_handler(panic_info_t *info) {
   s_last_panic.exception = (int32_t)info->exception;
   copy_str(s_last_panic.reason, sizeof(s_last_panic.reason), info->reason);
   copy_str(s_last_panic.detail, sizeof(s_last_panic.detail), info->description);
-  TaskHandle_t t = xTaskGetCurrentTaskHandle();
+  // (not xTaskGetCurrentTaskHandle(): on Xtensa it lets interrupts of level 4 in
+  // again, and a watchdog's, which is still pending, came right back here)
+  TaskHandle_t t = xTaskGetCurrentTaskHandleForCore(info->core);
   copy_str(s_last_panic.task, sizeof(s_last_panic.task), t ? pcTaskGetName(t) : "?");
   std::fill(std::begin(s_last_panic.backtrace), std::end(s_last_panic.backtrace), 0);
 #if CONFIG_IDF_TARGET_ARCH_XTENSA
@@ -431,7 +434,7 @@ extern "C" IRAM_ATTR void __wrap_esp_panic_handler(panic_info_t *info) {
 
 extern "C" void __real_panic_abort(const char *details);
 IRAM_ATTR void note_task_and_backtrace() {
-  TaskHandle_t t = xTaskGetCurrentTaskHandle();
+  TaskHandle_t t = xTaskGetCurrentTaskHandleForCore(esp_cpu_get_core_id());
   copy_str(s_last_panic.task, sizeof(s_last_panic.task), t ? pcTaskGetName(t) : "?");
   std::fill(std::begin(s_last_panic.backtrace), std::end(s_last_panic.backtrace), 0);
 #if CONFIG_IDF_TARGET_ARCH_XTENSA
