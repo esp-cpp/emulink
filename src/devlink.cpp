@@ -400,7 +400,11 @@ extern "C" IRAM_ATTR void __wrap_esp_panic_handler(panic_info_t *info) {
   copy_str(s_last_panic.detail, sizeof(s_last_panic.detail), info->description);
   // (not xTaskGetCurrentTaskHandle(): on Xtensa it lets interrupts of level 4 in
   // again, and a watchdog's, which is still pending, came right back here)
-  TaskHandle_t t = xTaskGetCurrentTaskHandleForCore(info->core);
+  // (a cache error that is nobody's, as the ESP32-S3's access to a page that is
+  // not mapped: core -1, which the call below asserts on, and that abort's note
+  // took this one's place)
+  const int core = info->core >= 0 && info->core < portNUM_PROCESSORS ? info->core : esp_cpu_get_core_id();
+  TaskHandle_t t = xTaskGetCurrentTaskHandleForCore(core);
   copy_str(s_last_panic.task, sizeof(s_last_panic.task), t ? pcTaskGetName(t) : "?");
   std::fill(std::begin(s_last_panic.backtrace), std::end(s_last_panic.backtrace), 0);
 #if CONFIG_IDF_TARGET_ARCH_XTENSA
