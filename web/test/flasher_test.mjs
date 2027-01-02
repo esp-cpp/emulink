@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import {
   CHIPS, UsbSerialPort, checkImages, chipKey, describePort, fixEsptoolChipDetect, imageHeader, localOffsets, md5Hex,
-  parseManifest, parseOffset, parsePartitionTable, romOverUsb, romTransport, securityInfoChipId, isPlaceholderCore } from "../flasher.js";
+  parseManifest, parseOffset, parsePartitionTable, romOverUsb, romTransport, securityInfoChipId, isPlaceholderCore, coreImageCrc, appElfSha256 } from "../flasher.js";
 
 let n = 0;
 const test = async (name, fn) => { await fn(); n++; console.log("ok - " + name); };
@@ -130,6 +130,32 @@ await test("parsePartitionTable / imageHeader", () => {
   assert.deepEqual([p[0].label, p[0].offset, p[0].size], ["nvs", 0xa000, 0x6000]);
   assert.deepEqual(imageHeader(image(64, { chipId: 18, minRev: 1, maxRev: 199 })), { chipId: 18, minRev: 1, maxRev: 199 });
   assert.equal(imageHeader(TAB5_PT), null);
+});
+
+await test("coreImageCrc: the same core with another version in its header is the same", () => {
+  const core = (crc, version) => {
+    const h = new Uint8Array(512); h.set(new TextEncoder().encode("EMUCORE\0")); h.set(new TextEncoder().encode(version), 84);
+    new DataView(h.buffer).setUint32(80, crc, true); return h;
+  };
+  assert.equal(coreImageCrc(core(0xd061e518, "v2.0.0")), 0xd061e518);
+  assert.equal(coreImageCrc(core(0xd061e518, "v2.1.0")), coreImageCrc(core(0xd061e518, "v2.0.0")));
+  assert.equal(coreImageCrc(new Uint8Array(512)), null);
+  assert.equal(coreImageCrc(new Uint8Array(0)), null);
+});
+
+await test("appElfSha256: the app description's, nothing without one", () => {
+  const d = image(4096);
+  assert.equal(appElfSha256(d), "");
+  new DataView(d.buffer).setUint32(32, 0xabcd5432, true);
+  for (let i = 0; i < 32; i++) d[32 + 0x90 + i] = i;
+  assert.equal(appElfSha256(d), [...Array(32).keys()].map((b) => b.toString(16).padStart(2, "0")).join(""));
+  assert.equal(appElfSha256(d.subarray(0, 200)), "");
+});
+
+await test("checkImages: the emulator's image alone (an update) has no errors", () => {
+  const app = tab5Files().slice(3);
+  assert.deepEqual(checkImages(app, "esp32p4", 103).errors, []);
+  assert.match(checkImages(app, "esp32s3", 2).errors.join(), /another chip/);
 });
 
 await test("checkImages: the Tab5's full flash passes, keeping NVS", () => {

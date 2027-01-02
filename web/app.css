@@ -208,6 +208,7 @@ td.acts { text-align: right; white-space: nowrap; }
 .modal { position: fixed; inset: 0; background: rgba(0, 0, 0, .55); display: flex; align-items: center; justify-content: center; z-index: 20; padding: 16px; }
 .modal-box { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 20px; max-width: 460px; width: 100%; }
 .modal-box h3 { margin-top: 0; }
+#modalText { white-space: pre-line; }
 .toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: var(--card); border: 1px solid var(--line); padding: 10px 16px; border-radius: 10px; z-index: 30; max-width: calc(100% - 32px); box-shadow: 0 8px 24px rgba(0, 0, 0, .35); }
 .toast.err { border-color: var(--bad); }
 .foot { text-align: center; color: var(--muted); font-size: 13px; padding: 18px; }

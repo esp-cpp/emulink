@@ -220,11 +220,14 @@
           <dl class="kv two" id="infoList"></dl>
           <div class="row gap"><button class="btn" id="infoBtn">Refresh</button></div>
         </article>
-        <article class="card">
+        <article class="card wide">
           <h2>Firmware update</h2>
-          <p class="muted" id="updateHow">The emulator restarts into its updater, and the espp OTA console opens in a new tab to send the new firmware (<code>build/&lt;app&gt;.bin</code>).</p>
-          <div class="row gap"><button class="btn primary" id="updateBtn">Update firmware…</button><button class="btn" data-goto="flash">Full flash…</button></div>
+          <p class="muted" id="updateHow"></p>
+          <dl class="kv"><dt>Published</dt><dd id="updateOffered">—</dd></dl>
+          <div class="row gap"><button class="btn primary" id="updateBtn">Update firmware…</button><button class="btn" id="updateFlashBtn" data-goto="flash">Full flash…</button><button class="btn small" id="updateOwnBtn">My own build…</button></div>
           <p class="hint">A full flash also writes the bootloader and partition table.</p>
+          <div class="transfer" id="updateProgressRow" hidden><span id="updateProgressText"></span><progress id="updateProgress" max="1" value="0"></progress></div>
+          <p class="note" id="updateNote" hidden></p>
         </article>
         <article class="card">
           <h2>Restart</h2>
@@ -236,7 +239,7 @@
         </article>
         <article class="card wide" id="coresCard" hidden>
           <h2>Core files</h2>
-          <p class="muted">This firmware keeps its game cores' code on the SD card, in files that only the build that made them can load: <code id="coresDir">—</code>. After an update or a full flash, the new build's files have to be copied there (<code>emulink ota</code> does it; for <code>idf.py flash</code>, <code>emulink cores build</code>).</p>
+          <p class="muted">This firmware's game cores are files on the SD card: <code id="coresDir">—</code>. This page's update and full flash of the published build copy them, and so does <code>emulink ota</code>. After the programmer or <code>idf.py flash</code>, copy them here (or with <code>emulink cores build</code>).</p>
           <dl class="kv">
             <dt>On the card</dt><dd id="coresState">—</dd>
             <dt>Published</dt><dd id="coresPublished">—</dd>
