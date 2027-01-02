@@ -104,6 +104,9 @@ export class Parser {
 
 export class LinkError extends Error {}
 
+// (the waiters' key of a request whose reply has no correlation id)
+const inOrderKey = (module) => "module " + module;
+
 // -------------------------------------------------------------- transport --
 /** The vendor interface of one USB device. */
 export class UsbLink {
@@ -111,7 +114,7 @@ export class UsbLink {
     this.device = device;
     this.iface = null; this.epIn = null; this.epOut = null;
     this.parser = new Parser();
-    this.waiters = new Map(); // correlation -> {module, resolve, reject, timer, types}
+    this.waiters = new Map(); // correlation (or inOrderKey()) -> {module, resolve, reject, timer, types}
     // (from anywhere: a reply to a page closed before reading it must not pass
     // for the reply to this one's first request)
     this.corr = Math.floor(Math.random() * 0xffff);
@@ -190,9 +193,10 @@ export class UsbLink {
       if (!r.data || !r.data.byteLength) continue;
       for (const f of this.parser.feed(new Uint8Array(r.data.buffer, r.data.byteOffset, r.data.byteLength))) {
         if (!f.isReply) continue;
-        const w = f.correlation !== null ? this.waiters.get(f.correlation) : null;
+        const key = f.correlation !== null ? f.correlation : inOrderKey(f.module);
+        const w = this.waiters.get(key);
         if (w && w.module === f.module && (!w.types || w.types.includes(f.type))) {
-          this.waiters.delete(f.correlation); clearTimeout(w.timer); w.resolve(f);
+          this.waiters.delete(key); clearTimeout(w.timer); w.resolve(f);
         }
       }
     }
@@ -214,9 +218,13 @@ export class UsbLink {
   }
 
   /** A request and its reply (matched by module and correlation id). The
-   *  device answers in order, so several can be in flight (see readChunks). */
-  request(module, type, payload = new Uint8Array(0), { timeoutMs = 15000, types = null } = {}) {
-    const corr = this.corr = (this.corr % 0xffff) + 1;
+   *  device answers in order, so several can be in flight (see readChunks).
+   *  inOrder: for a module whose replies carry no correlation id (the espp OTA
+   *  service): the next reply is this request's, so one at a time. */
+  request(module, type, payload = new Uint8Array(0), { timeoutMs = 15000, types = null, inOrder = false } = {}) {
+    if (inOrder && this.waiters.has(inOrderKey(module)))
+      return Promise.reject(new LinkError(`module 0x${module.toString(16)} is still at its last request`));
+    const corr = inOrder ? inOrderKey(module) : (this.corr = (this.corr % 0xffff) + 1);
     const reply = new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.waiters.delete(corr);
@@ -224,7 +232,7 @@ export class UsbLink {
       }, timeoutMs);
       this.waiters.set(corr, { module, resolve, reject, timer, types });
     });
-    const frame = buildFrame(module, type, payload, corr);
+    const frame = buildFrame(module, type, payload, inOrder ? null : corr);
     const sent = this.sendQueue.then(() => this.send(frame));
     this.sendQueue = sent.catch(() => {
       const w = this.waiters.get(corr);
@@ -269,6 +277,47 @@ const cat = (...parts) => {
   for (const p of parts) { out.set(p, o); o += p.length; }
   return out;
 };
+
+// -------------------------------------------------------- firmware update --
+// The espp OTA service (espp_ota's protocol.py): BEGIN (u32 size), the image in
+// DATA frames, FINISH; each is answered with OK (u32 bytes received) or ERROR
+// (u32 code, text) before the next one goes out.
+const OTA = { BEGIN: 0x01, DATA: 0x02, FINISH: 0x03, ABORT: 0x04, OK: 0x05, ERROR: 0x06 };
+const OTA_BUSY = 16; // (EBUSY: a session an earlier host left behind)
+
+export class OtaError extends Error {
+  constructor(message, code) { super(message); this.code = code; }
+}
+
+/** Sends `image` (Uint8Array) to the OTA service on `module`, which writes it
+ *  to the emulator's other slot, checks it and restarts into it. Throws when it
+ *  did not go in: the firmware that runs stays. progress(sent, total). */
+export async function sendUpdate(link, module, image, progress = () => {}) {
+  if (!image.length) throw new OtaError("the image is empty");
+  const ask = async (type, payload, timeoutMs) => {
+    const f = await link.request(module, type, payload, { timeoutMs, types: [OTA.OK, OTA.ERROR], inOrder: true });
+    if (f.type === OTA.OK) return;
+    const p = f.payload;
+    throw p.length < 4 ? new OtaError("the emulator refused the update")
+      : new OtaError(dec.decode(p.subarray(4)), new DataView(p.buffer, p.byteOffset, 4).getUint32(0, true));
+  };
+  const begin = () => ask(OTA.BEGIN, u32le(image.length), 60000); // (it erases the slot)
+  const abort = () => ask(OTA.ABORT, undefined, 5000).catch(() => {});
+  try { await begin(); }
+  catch (e) {
+    if (e.code !== OTA_BUSY) throw e;
+    await abort();
+    await begin();
+  }
+  try {
+    for (let off = 0; off < image.length; off += MAX_PAYLOAD) {
+      const part = image.subarray(off, off + MAX_PAYLOAD);
+      await ask(OTA.DATA, part, 10000);
+      progress(off + part.length, image.length);
+    }
+    await ask(OTA.FINISH, undefined, 60000); // (it reads the image back)
+  } catch (e) { await abort(); throw e; }
+}
 
 export class ControlError extends Error {}
 

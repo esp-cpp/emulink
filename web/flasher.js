@@ -125,6 +125,12 @@ const CORE_VERSION_OFFSET = 84, PLACEHOLDER = "no game";
 export const isPlaceholderCore = (header) => header.length >= CORE_VERSION_OFFSET + PLACEHOLDER.length &&
   String.fromCharCode(...header.subarray(CORE_VERSION_OFFSET, CORE_VERSION_OFFSET + PLACEHOLDER.length)) === PLACEHOLDER;
 
+const CORE_IMAGE_CRC_OFFSET = 80;
+/** A core file's image's CRC-32 (from its header), or null if it is no core file. Files of the same core built twice
+ *  can differ in their header (the version in it), not in this. */
+export const coreImageCrc = (header) => header.length >= CORE_VERSION_OFFSET && String.fromCharCode(...header.subarray(0, 8)) === "EMUCORE\0"
+  ? new DataView(header.buffer, header.byteOffset + CORE_IMAGE_CRC_OFFSET, 4).getUint32(0, true) : null;
+
 function parseCores(c) {
   if (c == null) return null;
   if (typeof c !== "object" || Array.isArray(c)) throw new Error("manifest.json's cores is not an object");
@@ -195,6 +201,12 @@ const isPartitionTable = (d) => d && d.length >= PART_ENTRY_SIZE && (d[0] | (d[1
 export function imageHeader(d) {
   if (!d || d.length < 24 || d[0] !== IMAGE_MAGIC) return null;
   return { chipId: d[12] | (d[13] << 8), minRev: d[15] | (d[16] << 8), maxRev: d[17] | (d[18] << 8) };
+}
+/** An app image's ELF SHA-256 in hex (esp_app_desc_t's app_elf_sha256), or "" if it has no app description. */
+export function appElfSha256(d) {
+  const o = 24 + 8; // (after the image's and the first segment's headers)
+  if (!d || d.length < o + 256 || new DataView(d.buffer, d.byteOffset + o, 4).getUint32(0, true) !== 0xabcd5432) return "";
+  return [...d.subarray(o + 0x90, o + 0xb0)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 const fmtRev = (r) => "v" + Math.floor(r / 100) + "." + (r % 100);
 

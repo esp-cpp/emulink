@@ -1,8 +1,8 @@
 // Emulator Console: the web app the emulators advertise as their WebUSB
 // landing page. Shared, byte for byte, by esp-box-emu and tab5-emu.
-import { BUTTONS, Control, ControlError, DEVICES, MODULE, PID, ROOT, UsbLink, VID, rgb565ToImageData } from "./link.js";
+import { BUTTONS, Control, ControlError, DEVICES, MODULE, PID, ROOT, UsbLink, VID, rgb565ToImageData, sendUpdate } from "./link.js";
 import { CHIPS, MANIFEST_PATH, checkImages, chipKey, flashImages, hexAddr, imageHeader, localOffsets, parseManifest,
-         parseOffset, requestRomPort, romTransport, isPlaceholderCore } from "./flasher.js";
+         parseOffset, requestRomPort, romTransport, isPlaceholderCore, coreImageCrc, appElfSha256 } from "./flasher.js";
 
 const $ = (id) => document.getElementById(id);
 const h = (tag, attrs = {}, ...kids) => {
@@ -134,6 +134,7 @@ async function connect(device) {
   else if (control && control.version < 4) toast(`Firmware speaks control protocol ${control.version}: update it for every feature here (4).`, true);
   showTab(state.tab);
   flash.onConnected();
+  update.onConnected();
   if (state.tab !== "library") loadLibrary().catch(() => {}); // (the names for the status)
   pollStatus();
   state.statusTimer = setInterval(pollStatus, 1000);
@@ -205,7 +206,7 @@ async function autoConnect() {
 
 // ----------------------------------------------------------------- status --
 async function pollStatus() {
-  if (!state.ctl || pollStatus.busy) return;
+  if (!state.ctl || pollStatus.busy || update.sending()) return; // (an update has the link to itself)
   pollStatus.busy = true;
   try {
     const st = await state.ctl.status();
@@ -717,9 +718,7 @@ function debounce(fn, ms) {
 
 // ----------------------------------------------------------------- system --
 async function loadSystem() {
-  $("updateHow").textContent = otaModule()
-    ? "This emulator takes the new firmware itself, while it runs (quit a game first), and shows the progress on its screen. The espp OTA console opens in a new tab to send it (build/<app>.bin); the emulator restarts into it when it is in."
-    : "The emulator restarts into its updater, and the espp OTA console opens in a new tab to send the new firmware (build/<app>.bin).";
+  update.open();
   const info = await guarded(() => state.ctl.info());
   const rows = [];
   const add = (k, v) => { if (v != null && v !== "") rows.push(h("dt", {}, k), h("dd", {}, v)); };
@@ -791,35 +790,125 @@ async function handOff(app, moduleId) {
 }
 
 // The device's own OTA service, if it updates itself (discovery lists it: two
-// emulator slots); else the update goes through its updater app (a device
-// still on its older partition table)
+// emulator slots); else (a device still on its older partition table) a full
+// flash, or its updater app for a build of one's own
 const otaModule = () => state.discovery?.modules.find((m) => m.protocol === "espp.ota") || null;
 
-async function updateFirmware() {
-  const ota = otaModule();
-  if (ota) {
-    // (it does not write its flash under a game: the OTA console would only be told so)
-    if (state.status?.state === "game") { toast("A game is running: quit it first, then update.", true); return; }
-    if (!(await confirmModal("Update the firmware?", "The espp OTA console opens in a new tab: pick build/<app>.bin there. The emulator takes it while it runs, shows the progress on its screen, and restarts into it when it is in.", "Open the OTA console"))) return;
-    await handOff("ota_console.html", ota.id);
-    return;
+const update = (() => {
+  let busy = false, sending = false;
+  let sent = null;        // the published build just sent, until the emulator is back
+  const canItself = () => !!otaModule() && !!state.discovery?.modules.some((m) => m.id === MODULE.CONTROL);
+
+  function note(cls, text) {
+    const n = $("updateNote");
+    n.hidden = !text; n.className = "note" + (cls ? " " + cls : ""); n.textContent = text || "";
+    if (text) n.scrollIntoView({ block: "nearest" }); // (on a phone the card is longer than the screen)
   }
-  if (!(await confirmModal("Update the firmware?", "The emulator restarts into its updater (a running game is quit without saving). The espp OTA console then opens in a new tab: pick build/<app>.bin there.", "Restart into the updater"))) return;
-  const tab = window.open("about:blank", "_blank");
-  if (!tab) { toast("Allow pop-ups for this page to open the OTA console", true); return; }
-  const url = handoffUrl("ota_console.html", MODULE.OTA);
-  // the updater comes up with the same serial: it is the OTA console's to open
-  state.autoReconnect = false;
-  try { await state.ctl.enterUpdater(); } catch (e) { state.autoReconnect = true; tab.close(); toast(e.message || String(e), true); return; }
-  // It answers first, then shows the update on its screen (quitting a game
-  // for it) and restarts: the OTA console opens once the emulator is gone,
-  // or it could find the emulator instead of the updater.
-  toast("The emulator restarts into its updater…");
-  const link = state.link;
-  for (let i = 0; i < 100 && state.link === link; i++) await new Promise((r) => setTimeout(r, 100));
-  await disconnect();
-  tab.location.href = url;
-}
+  function progressRow(frac, text = "") {
+    $("updateProgressRow").hidden = frac == null;
+    if (frac == null) return;
+    $("updateProgress").value = frac; $("updateProgressText").textContent = text;
+  }
+  function render() {
+    const itself = canItself();
+    $("updateHow").textContent = itself
+      ? "The emulator takes the new firmware while it runs (quit a game first), shows the progress on its screen and restarts into it. One that does not start goes back to the firmware before it. The game cores on the SD card follow by themselves."
+      : "This emulator's flash still has the older layout, which cannot take an update from this page. Full flash it once: it then has room for two firmwares, and updates itself from here. The SD card (games, saves, settings) stays as it is.";
+    $("updateOffered").textContent = flash.offered();
+    $("updateBtn").hidden = !itself;
+    $("updateBtn").disabled = $("updateOwnBtn").disabled = busy;
+    $("updateFlashBtn").classList.toggle("primary", !itself);
+  }
+
+  // the build published next to this page, straight into the emulator's other slot
+  async function published() {
+    const ota = otaModule(), link = state.link;
+    if (busy || !ota || !link) return;
+    // (it does not write its flash under a game)
+    if (state.status?.state === "game") { toast("A game is running: quit it first, then update.", true); return; }
+    if (state.status?.usb_drive) { toast("The PC has the SD card: give it back to the emulator first (Dashboard).", true); return; }
+    if (cores.copying()) { toast("The core files are still being copied: update when they are in.", true); return; }
+    busy = true; render(); note("", "Looking at the published build…"); progressRow(null);
+    let lock = null;
+    try {
+      const info = await state.ctl.info();
+      const m = await flash.published(info);
+      const lost = statesLost(await cores.breaksStates(m));
+      const same = sameBuild(info.firmware, m);
+      const ok = await confirmModal(same ? "Send this firmware again?" : `Update to ${m.version}?`,
+        (same ? `The emulator already runs the published build (${info.firmware}).` : `The emulator runs ${info.firmware}; the published build is ${m.version}.`) +
+        " It takes a minute or two with the game cores: keep it plugged in, and this page open." + lost, same ? "Send it again" : "Update");
+      if (!ok || state.link !== link) { note("", ok ? "" : "Update cancelled."); return; }
+      const image = await flash.publishedApp(m, info, (t) => note("", t));
+      try { lock = await navigator.wakeLock?.request("screen"); } catch (_) {}
+      stopLive();
+      const t0 = Date.now();
+      note("", "The emulator makes room for the new firmware…");
+      sending = true;
+      await sendUpdate(link, ota.id, image, (n, total) => {
+        const sec = (Date.now() - t0) / 1000;
+        if (n === total) note("", "The emulator checks the new firmware…"); else if (n <= 4096) note("", "");
+        progressRow(n / total, `Sending ${m.version} · ${Math.round((100 * n) / total)}%` + (sec > 1 ? ` · ${(n / 1024 / sec).toFixed(0)} KiB/s` : ""));
+      });
+      sent = m;
+      cores.copyAfterFlash(m); // (once it runs)
+      progressRow(1, `Sent in ${((Date.now() - t0) / 1000).toFixed(0)} s`);
+      note("ok", "The new firmware is in, and the emulator restarts into it. This page connects to it again in a few seconds and copies the game cores.");
+    } catch (e) {
+      progressRow(null);
+      note("err", "The update failed: " + String((e && e.message) || e).replace(/\.$/, "") + ". The firmware that runs stays.");
+    } finally {
+      busy = sending = false;
+      try { await lock?.release(); } catch (_) {}
+      render();
+    }
+  }
+
+  // another build's .bin file: the espp OTA console sends it
+  async function own() {
+    const ota = otaModule();
+    if (ota) {
+      if (state.status?.state === "game") { toast("A game is running: quit it first, then update.", true); return; }
+      if (!(await confirmModal("Send your own build?", "The espp OTA console opens in a new tab: pick build/<app>.bin there. The emulator takes it while it runs, shows the progress on its screen, and restarts into it when it is in. Its game cores are for you to copy afterwards (Core files, below).", "Open the OTA console"))) return;
+      await handOff("ota_console.html", ota.id);
+      return;
+    }
+    if (!(await confirmModal("Send your own build?", "The emulator restarts into its updater (a running game is quit without saving). The espp OTA console then opens in a new tab: pick build/<app>.bin there.", "Restart into the updater"))) return;
+    const tab = window.open("about:blank", "_blank");
+    if (!tab) { toast("Allow pop-ups for this page to open the OTA console", true); return; }
+    const url = handoffUrl("ota_console.html", MODULE.OTA);
+    // the updater comes up with the same serial: it is the OTA console's to open
+    state.autoReconnect = false;
+    try { await state.ctl.enterUpdater(); } catch (e) { state.autoReconnect = true; tab.close(); toast(e.message || String(e), true); return; }
+    // It answers first, then shows the update on its screen (quitting a game
+    // for it) and restarts: the OTA console opens once the emulator is gone,
+    // or it could find the emulator instead of the updater.
+    toast("The emulator restarts into its updater…");
+    const link = state.link;
+    for (let i = 0; i < 100 && state.link === link; i++) await new Promise((r) => setTimeout(r, 100));
+    await disconnect();
+    tab.location.href = url;
+  }
+
+  return {
+    init() {
+      $("updateBtn").onclick = () => published();
+      $("updateOwnBtn").onclick = () => own();
+      addEventListener("beforeunload", (e) => { if (sending) { e.preventDefault(); e.returnValue = ""; } });
+    },
+    open() { render(); flash.check().then(render); },
+    sending: () => sending,
+    onConnected() {
+      if (!sent) return;
+      const m = sent; sent = null;
+      state.ctl?.info().then((i) => {
+        progressRow(null);
+        if (sameBuild(i?.firmware, m)) note("ok", `The emulator is back, running ${i.firmware}.` + (m.cores ? " Its game cores are being looked after below." : ""));
+        else cores.copyAfterFlash(null), note("warn", `The emulator is back, but runs ${i?.firmware || "another firmware"}, not the published ${m.version}: the new one did not start, so it went back.`);
+      }).catch(() => {});
+    },
+  };
+})();
 
 async function reboot(bootloader) {
   const text = bootloader ? "The emulator restarts into the ROM download mode, for idf.py flash. It comes back after a flash or a reset." : "The emulator restarts (a running game is left without saving).";
@@ -847,6 +936,14 @@ const CHIP_BY_IMAGE_ID = Object.fromEntries(Object.entries(CHIPS).map(([k, c]) =
 const commitOf = (v) => (/(?:^|-g)([0-9a-f]{7,40})(?:-dirty)?$/.exec(v || "") || [])[1] || "";
 const sameBuild = (running, m) => !!running && !!m && (running === m.version ||
   (!!commitOf(running) && (m.commit || commitOf(m.version)).startsWith(commitOf(running))));
+// The games whose save states only the very core that made them can load (they
+// are the game's whole memory, addresses and all): what to say when a build
+// brings another one. files: those it changes on the card (cores.breaksStates()).
+const OWN_STATES = { "mgs.core": "Metal Gear Solid", "tpm.core": "The Phantom Menace" };
+function statesLost(files) {
+  const games = files.map((f) => OWN_STATES[f]);
+  return games.length ? `\n\nIt changes the core of ${games.join(" and ")}: save states of ${games.length > 1 ? "these games" : "this game"} made before will not load. Save inside the game first if you want to keep your progress.` : "";
+}
 
 const flash = (() => {
   let manifest = null, manifestError = "", manifestMissing = false, checking = false, checkedAt = 0;
@@ -899,17 +996,38 @@ const flash = (() => {
       if (manifestMissing && source === "published" && !local.length) setSource("local");
     } finally { checking = false; checkedAt = Date.now(); render(); }
   }
-  async function downloadPublished() {
+  async function downloadPublished(m = manifest, files = m.files, say = (t) => note("", t)) {
     const out = [];
-    for (const [i, f] of manifest.files.entries()) {
-      note("", `Downloading ${f.path} (${i + 1} of ${manifest.files.length})…`);
+    for (const [i, f] of files.entries()) {
+      say(`Downloading ${f.path} (${i + 1} of ${files.length})…`);
       let res;
-      try { res = await fetch(new URL(f.path, manifest.url).href, { cache: "no-store" }); }
+      try { res = await fetch(new URL(f.path, m.url).href, { cache: "no-store" }); }
       catch (e) { throw new Error("could not download " + f.path + " (" + errText(e) + ")"); }
       if (!res.ok) throw new Error(f.path + " is not published next to manifest.json (HTTP " + res.status + ")");
       out.push({ offset: f.offset, name: f.path, data: new Uint8Array(await res.arrayBuffer()) });
     }
     return out;
+  }
+  // the published build, if it is for the emulator with this system info: throws saying why not
+  async function publishedFor(info) {
+    for (let i = 0; checking && i < 100; i++) await new Promise((r) => setTimeout(r, 100));
+    await checkManifest(true);
+    if (!manifest) throw new Error(manifestError || "no published build");
+    if (info?.project && manifest.project && info.project !== manifest.project)
+      throw new Error(`the published build is ${manifest.project}, but this emulator is ${info.project}`);
+    return manifest;
+  }
+  // its emulator image alone (an update), checked
+  async function publishedApp(m, info, say) {
+    const app = m.files.find((f) => f.role === "app");
+    if (!app) throw new Error("the published build names no emulator image");
+    const [file] = await downloadPublished(m, [app], say);
+    if (!imageHeader(file.data)) throw new Error(app.path + " is not an app image");
+    const { errors } = checkImages([file], m.chip, info?.chip_revision ?? null);
+    if (chipKey(info?.chip) !== m.chip) errors.push(`it is for the ${CHIPS[m.chip].name}, but this emulator is an ${info?.chip}`);
+    if (m.cores && appElfSha256(file.data) !== m.cores.elf_sha256) errors.push("another build was published meanwhile: try again");
+    if (errors.length) throw new Error(errors.join("; "));
+    return file.data;
   }
 
   // ---- the user's files ----
@@ -938,10 +1056,7 @@ const flash = (() => {
   async function prepare() {
     let files;
     if (source === "published") {
-      if (!manifest) await checkManifest(true);
-      if (!manifest) throw new Error(manifestError || "no published build");
-      if (device?.project && manifest.project && device.project !== manifest.project)
-        throw new Error(`the published build is ${manifest.project}, but this emulator is ${device.project}`);
+      await publishedFor(device);
       files = await downloadPublished();
     } else {
       if (!local.length) throw new Error("pick the build's files first");
@@ -977,8 +1092,9 @@ const flash = (() => {
       return;
     }
     const what = imagesFrom === "published" ? "the published build " + manifest.version : "your " + images.length + " files";
+    const lost = imagesFrom === "published" ? statesLost(await cores.breaksStates(manifest).catch(() => [])) : "";
     const ok = await confirmModal("Full flash this emulator?",
-      `Writes ${what} (${images.length} images). The emulator restarts into its ROM download mode now (a running game is left without saving), then you pick its port. The SD card and its settings are not touched.`,
+      `Writes ${what} (${images.length} images). The emulator restarts into its ROM download mode now (a running game is left without saving), then you pick its port. The games, saves and settings on the SD card are not touched.` + lost,
       "Restart into download mode");
     if (!ok || !state.ctl) { phase = "idle"; note("", "Full flash cancelled."); render(); return; }
     phase = "rebooting"; render();
@@ -1064,12 +1180,16 @@ const flash = (() => {
     render();
   }
 
-  function render() {
+  function offered() {
     const running = state.status?.firmware || device?.firmware || "";
-    $("flashOffered").textContent = checking ? "checking…"
+    return checking ? "checking…"
       : manifest ? manifest.version + (manifest.commit && !manifest.commit.startsWith(commitOf(manifest.version) || "-") ? ` (${manifest.commit.slice(0, 7)})` : "") + (manifest.built ? `, built ${manifest.built}` : "") +
         (manifest.project ? ` · ${manifest.project}` : "") + (running ? (sameBuild(running, manifest) ? ` · the commit this emulator runs (${running})` : ` · this emulator runs ${running}`) : "")
       : checkedAt ? (manifestMissing ? manifestError : "unusable: " + manifestError) : "not checked yet";
+  }
+
+  function render() {
+    $("flashOffered").textContent = offered();
     $("flashManifestNote").hidden = !(manifest && manifest.note && source === "published");
     $("flashManifestNote").textContent = manifest?.note || "";
     const list = images && imagesFrom === source ? images : source === "published" ? manifest?.files.map((f) => ({ offset: f.offset, name: f.path })) : local;
@@ -1128,6 +1248,8 @@ const flash = (() => {
       }
       if (state.tab === "flash") flash.open();
     },
+    check: () => checkManifest(false),
+    offered, published: publishedFor, publishedApp,
     // the link drop step 1 asked for: true once
     takeLinkLoss() { const e = expectLoss; expectLoss = false; return e; },
   };
@@ -1151,6 +1273,7 @@ const cores = (() => {
   let checkedFor = "";     // the firmware (elf_sha256) the card was checked for
   let present = null;      // Map(file name -> size) in its folder; null: not checked
   let sharedPresent = null; // Map(file name -> size) in the shared folder
+  let differing = [];      // its shared files that are not the published build's (when that one runs)
   let published = null;    // the published build's {elf_sha256, files: [{file, size, url}]}, if the running one
   let publishedText = "—";
   let picked = null;       // a chosen cores folder: {elf_sha256, files: [{file, size, blob}]}
@@ -1179,6 +1302,27 @@ const cores = (() => {
     return !isPlaceholderCore(await state.ctl.readRange(st.cores.shared_dir + "/" + f.file, 0, 512));
   }
 
+  // the source's files of OWN_STATES that are another core than the card's: the
+  // core itself (its image's CRC, which its save states carry), not the version
+  // beside it in the header
+  async function breaksStates(src, st) {
+    const out = [];
+    if (!src || !st?.cores?.shared_dir || !sharedPresent || !state.ctl) return out;
+    for (const f of src.shared) {
+      if (!OWN_STATES[f.file] || !sharedPresent.has(f.file) || (await keepShared(st, f))) continue;
+      const card = coreImageCrc(await state.ctl.readRange(st.cores.shared_dir + "/" + f.file, 0, 512));
+      if (card !== null && card !== coreImageCrc(await head(f))) out.push(f.file);
+    }
+    return out;
+  }
+  // a source's file's header
+  async function head(f) {
+    if (f.blob) return new Uint8Array(await f.blob.slice(0, 512).arrayBuffer());
+    const res = await fetch(f.url, { cache: "no-store", headers: { Range: "bytes=0-511" } });
+    if (!res.ok) throw new Error(`${f.file} is not published (HTTP ${res.status})`);
+    return new Uint8Array(await res.arrayBuffer()).subarray(0, 512); // (a server without ranges sends it all)
+  }
+
   function note(cls, text) {
     const n = $("coresNote");
     n.hidden = !text; n.className = "note" + (cls ? " " + cls : ""); n.textContent = text || "";
@@ -1199,13 +1343,20 @@ const cores = (() => {
     return wanted(st).filter((f) => present.get(f.file) !== f.size)
       .concat(wantedShared(st).filter((file) => !sharedPresent.has(file)).map((file) => ({ file, size: st.cores.shared[file] })));
   }
-  // the files of a source the card lacks (only the ones the firmware needs)
-  const toCopy = (src, st) => src.files.filter((f) => (missing(st) || wanted(st)).some((w) => w.file === f.file));
+  // the files of a source to copy, each with its folder: the ones the firmware
+  // needs that the card lacks, and the shared ones the card does not have as they are
+  async function toCopy(src, st) {
+    const out = src.files.filter((f) => (missing(st) || wanted(st)).some((w) => w.file === f.file)).map((f) => Object.assign({ dir: st.cores.dir }, f));
+    if (st.cores.shared_dir) {
+      for (const f of src.shared || []) if (!(await sameShared(st, f)) && !(await keepShared(st, f))) out.push(Object.assign({ dir: st.cores.shared_dir }, f));
+    }
+    return out;
+  }
 
   async function check() {
     const st = state.status;
     if (checking || copying || !st?.cores || !state.ctl) return;
-    checking = true; checkError = ""; present = null; sharedPresent = null; render();
+    checking = true; checkError = ""; present = null; sharedPresent = null; differing = []; render();
     try {
       checkedFor = st.elf_sha256;
       if (st.usb_drive) throw new Error("the SD card is on the PC (USB drive)");
@@ -1233,6 +1384,11 @@ const cores = (() => {
           if (fits(src, st)) published = src;
         }
       } catch (e) { publishedText = errText(e); }
+      // (the same firmware with an older build's cores: after the programmer or idf.py flash)
+      if (published && present && !auto) {
+        try { differing = (await toCopy(published, st)).filter((f) => sharedPresent.has(f.file)).map((f) => f.file); }
+        catch (e) { publishedText += "; not compared: " + errText(e); }
+      }
     } finally { checking = false; render(); }
     if (present && auto && fits(auto, state.status)) { const a = auto; auto = null; copy(a); }
   }
@@ -1242,19 +1398,14 @@ const cores = (() => {
     if (copying || !st?.cores || !state.ctl) return;
     if (!fits(src, st)) { note("err", "These core files are another build's, not this firmware's."); return; }
     if (!present) { note("err", "The SD card could not be checked" + (checkError ? ": " + checkError : "") + "."); return; }
-    const dir = st.cores.dir;
+    const dir = st.cores.dir, sharedDir = st.cores.shared_dir;
     copying = true; note("", ""); render();
     const t0 = Date.now();
     try {
-      // the build's shared files the card does not have as they are
-      const sharedTodo = [];
-      if (st.cores.shared_dir) {
-        for (const f of src.shared || []) if (!(await sameShared(st, f)) && !(await keepShared(st, f))) sharedTodo.push(Object.assign({ dir: st.cores.shared_dir }, f));
-      }
-      const todo = toCopy(src, st).map((f) => Object.assign({ dir }, f)).concat(sharedTodo);
+      const todo = await toCopy(src, st);
       const total = todo.reduce((a, f) => a + f.size, 0);
       if (todo.some((f) => f.dir === dir)) await state.ctl.mkdir(dir);
-      if (sharedTodo.length) await state.ctl.mkdir(st.cores.shared_dir);
+      if (todo.some((f) => f.dir === sharedDir)) await state.ctl.mkdir(sharedDir);
       let done = 0;
       for (const [i, f] of todo.entries()) {
         const what = `${f.file} (${i + 1} of ${todo.length})`;
@@ -1329,10 +1480,11 @@ const cores = (() => {
     const n = wanted(st).length + wantedShared(st).length;
     $("coresState").textContent = checking ? "checking…" : copying ? "copying…"
       : !present ? (checkError ? "could not be checked: " + checkError : "not checked yet")
-      : !lack.length ? `all ${n} files` : `${lack.length} of ${n} files missing or incomplete: ${lack.map((f) => f.file).join(", ")}`;
+      : !lack.length ? `all ${n} files` + (differing.length ? `; not the published build's: ${differing.join(", ")}` : "") : `${lack.length} of ${n} files missing or incomplete: ${lack.map((f) => f.file).join(", ")}`;
     $("coresPublished").textContent = publishedText;
-    $("coresAlertText").textContent = `This firmware's game core files are not all on the SD card (${st.cores.dir}): games of the consoles they are for cannot start. Copy them from the published build or your build's cores folder.`;
-    $("coresCopyBtn").hidden = !published || !lack || !lack.length;
+    $("coresAlertText").textContent = `Some of this firmware's game core files are not on the SD card: games of the consoles they are for cannot start. ` +
+      (published ? "Copy them from the published build (System tab, Core files)." : "Update the firmware on the System tab, its cores come with it, or copy them from your build's cores folder there.");
+    $("coresCopyBtn").hidden = !published || !lack || !(lack.length || differing.length);
     $("coresCopyBtn").disabled = $("coresCheckBtn").disabled = checking || copying;
     $("coresPickBtn").classList.toggle("disabled", copying);
     $("coresPick").disabled = copying;
@@ -1341,12 +1493,12 @@ const cores = (() => {
   return {
     init() {
       $("coresCopyBtn").onclick = async () => {
-        const todo = toCopy(published, state.status);
+        const got = await guarded(async () => [await toCopy(published, state.status), await breaksStates(published, state.status)]);
+        if (!got) return;
+        const [todo, broken] = got;
         const bytes = todo.reduce((a, f) => a + f.size, 0);
-        const shared = (published.shared || []).length;
-        if (await confirmModal("Copy the core files?", `Copies ${todo.length} file${todo.length === 1 ? "" : "s"} (${fmtBytes(bytes)}) of the published ${published.version} to ${state.status.cores.dir}` +
-            (shared ? `, and its ${shared} shared core file${shared === 1 ? "" : "s"} to ${state.status.cores.shared_dir} where the card's differ` : "") +
-            ", then deletes the other builds' core folders on the card.", "Copy")) copy(published);
+        if (await confirmModal("Copy the core files?", `Copies ${todo.length} file${todo.length === 1 ? "" : "s"} (${fmtBytes(bytes)}) of the published ${published.version} to the card's cores folder` +
+            ", then deletes the other builds' core folders on the card." + statesLost(broken), "Copy")) copy(published);
       };
       $("coresCheckBtn").onclick = () => check();
       $("coresPick").onchange = (e) => { pick(e.target.files); e.target.value = ""; };
@@ -1357,9 +1509,15 @@ const cores = (() => {
       if ((st.elf_sha256 !== checkedFor && Date.now() >= retryAt) || (prev?.usb_drive && !st.usb_drive)) check();
       else render();
     },
-    reset() { checkedFor = ""; present = null; sharedPresent = null; published = null; picked = null; checkError = ""; retryAt = 0; render(); },
+    reset() { checkedFor = ""; present = null; sharedPresent = null; differing = []; published = null; picked = null; checkError = ""; retryAt = 0; render(); },
     /** A published build was just flashed: copy its core files when it runs. */
     copyAfterFlash(manifest) { auto = source(manifest); },
+    copying: () => copying,
+    /** The card's core files whose save states a published build's would not load. */
+    async breaksStates(manifest) {
+      for (let i = 0; checking && i < 100; i++) await new Promise((r) => setTimeout(r, 100));
+      return breaksStates(source(manifest), state.status);
+    },
   };
 })();
 
@@ -1473,11 +1631,11 @@ function init() {
   drop.addEventListener("dragleave", () => drop.classList.remove("over"));
   drop.addEventListener("drop", (e) => { e.preventDefault(); drop.classList.remove("over"); if (state.ctl) uploadFiles([...e.dataTransfer.files]); });
   $("infoBtn").onclick = () => loadSystem();
-  $("updateBtn").onclick = () => updateFirmware();
   $("rebootBtn").onclick = () => reboot(false);
   $("bootloaderBtn").onclick = () => reboot(true);
   $("serialBtn").onclick = () => openSerial();
   $("welcomeFlashBtn").onclick = () => showTab("flash");
+  update.init();
   flash.init();
   cores.init();
   $("logFilter").oninput = () => renderLog();

@@ -8,7 +8,7 @@ Edge offers it when the emulator is plugged in. It talks to the device's link
 
 - **Dashboard**: what runs, frame rate, memory, firmware, uptime, last crash,
   the SD card's USB drive mode, and a warning when the firmware's game core
-  files are not all on the card (tab5-emu).
+  files are not all on the card.
 - **Screen**: the game's (or the launcher's) screen, live, with an on-screen
   controller (or the keyboard), save states and quit. The screen is a touch
   screen too: click or drag on it to touch the device's screen there.
@@ -19,13 +19,10 @@ Edge offers it when the emulator is plugged in. It talks to the device's link
 - **Settings**: volume, mute, brightness, video scaling, resume last save
   (haptics on the box), as in the launcher.
 - **System**: chip, partitions, reset reason, the services on the link,
-  restart (or into download mode), and the firmware update with the espp
-  OTA console: straight to the emulator where it updates itself (its
-  discovery lists the OTA service, module 0: two emulator slots), else
-  through its updater app (an older partition table). The generic services
-  open in their espp web apps.
-  **Core files** (tab5-emu, see below) copies the running firmware's game
-  core files to the SD card.
+  restart (or into download mode), and the firmware update (see below). The
+  generic services open in their espp web apps.
+  **Core files** (see below) copies the running firmware's game core files
+  to the SD card.
 - **Full flash**: every image of a build written through the chip's ROM
   download mode (see below). It also works without a connection, for an
   emulator that no longer starts.
@@ -35,6 +32,26 @@ Plain HTML / CSS / ES modules, no build step. `link.js` is the protocol
 (stream_frame frames, emu.control, the espp system service), `flasher.js` the
 full flash (no DOM), `app.js` the page. It lives in esp-cpp/emulink (with
 `tools/emulink`), a submodule of both emulators.
+
+## Firmware update
+
+**Update firmware…** on the System tab sends the published build's emulator
+image (`firmware/latest/`, as for the full flash below) to the running
+emulator, which writes its other slot, checks the image and restarts into it
+(the espp OTA service, `sendUpdate()` in `link.js`). The page connects to it
+again and copies the build's core files to the card, those that differ. It
+needs no file and no other page, and works wherever WebUSB does, Android
+included.
+
+- Before it starts, the page says what runs and what it would bring. Save
+  states of Metal Gear Solid and The Phantom Menace load only in the very core
+  that made them: if the build has another one than the card, it says so
+  (`breaksStates()`: the core's own CRC, not the version beside it).
+- A page closed half way leaves the running firmware as it is. The next update
+  begins anew.
+- **My own build…** hands a `.bin` file of yours to the espp OTA console.
+- An emulator on the older flash layout (its discovery lists no OTA service)
+  is sent to the full flash, once.
 
 ## Full flash
 
@@ -65,7 +82,8 @@ The images come from:
     "files": [{"offset", "path", "role"}], "cores"}`; `cores` (tab5-emu) is
     `{"card_dir", "elf_sha256", "files": [{"path": "cores/<core>.bin",
     "size"}]}`.
-  - Each emulator's Pages workflow publishes its latest main build there.
+  - Each emulator's Pages workflow publishes its newest build there: a
+    release's, or a later one of main.
 - **Your own build's files**: its `.bin` files and `flasher_args.json`, which
   gives their offsets.
   - From CI, unzip `firmware-binaries.zip` and pick everything in it.
@@ -111,6 +129,8 @@ runtime; re-check both when bumping the version.
 `node web/test/flasher_test.mjs` checks `flasher.js` without dependencies:
 the manifest, offsets, the image and partition checks, MD5, the port choice,
 `UsbSerialPort` against a WebUSB stand-in, and the chip-detect patch.
+`node web/test/link_test.mjs` checks the firmware update in `link.js` against a
+stand-in for the emulator.
 
 Try it locally: `python3 -m http.server -d web 8000`, then open
 http://localhost:8000 (WebUSB needs https or localhost). Only one program can
@@ -121,22 +141,26 @@ on a push to main.
 
 ## Core files
 
-tab5-emu keeps its game cores' code on the SD card, in files that only the
-build which made them can load: `/sdcard/cores/<the first 8 hex digits of
-the firmware's ELF SHA-256>/<core>.bin`. STATUS's `cores` is `{dir, files:
-{name: size}}` (that folder, and the files the firmware needs there), null
-for a firmware without core files, which hides all of this.
+The emulators keep their game cores on the SD card. Today's are emulator-SDK
+cores, `/sdcard/cores/<core>.core`, which any firmware with the SDK runs
+(STATUS's `cores.shared_dir` and `cores.shared`). Files that only the build
+which made them can load go to `/sdcard/cores/<the first 8 hex digits of the
+firmware's ELF SHA-256>/<core>.bin`: STATUS's `cores` is `{dir, files: {name:
+size}}` (that folder, and the files the firmware needs there), null for a
+firmware without core files, which hides all of this.
 
 When the page connects (and when the card comes back from the PC), it lists
 that folder and compares it with those files: a missing file, or one of
 another size, is reported (with the card on the PC, or the listing failing,
 it says the card could not be checked, and tries again a few seconds later).
+Where the emulator runs the published build, shared cores that are not that
+build's are named too (after the programmer or `idf.py flash`, say).
 They are copied over the link from the published build (the manifest's
 `cores`, when its `elf_sha256` is the firmware's), or from a build's `cores`
 folder chosen on the System tab (its `cores.json` lists them; `build/cores`,
 or `cores` in the CI's `firmware-binaries.zip`). Then the other builds'
-folders under `/sdcard/cores` are deleted. A full flash of the published
-build copies its files by itself once the emulator runs it.
+folders under `/sdcard/cores` are deleted. An update to the published build,
+or a full flash of it, copies its files by itself once the emulator runs it.
 
 STATUS's `launch_error` says why the last game did not start (its core file
 missing or damaged, say), and `launch_failures` counts the failures: the page
